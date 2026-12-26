@@ -170,6 +170,11 @@ impl PlaylistSummary {
     pub fn cover(&self, size: u32) -> String {
         sized_cover(&self.cover_img_url, size)
     }
+
+    /// 是否是账号的云端「我喜欢的音乐」歌单；心动模式只接受这种歌单。
+    pub fn is_liked(&self) -> bool {
+        self.special_type == 5
+    }
 }
 
 /// 歌单里的曲目引用。详情接口只返回前一部分完整歌曲对象，
@@ -457,6 +462,7 @@ mod tests {
         assert_eq!(playlist.track_count, 32);
         assert!(playlist.subscribed);
         assert_eq!(playlist.special_type, 0);
+        assert!(!playlist.is_liked());
         assert_eq!(playlist.creator.unwrap().nickname, "云村听歌人");
 
         let liked: PlaylistSummary = serde_json::from_value(json!({
@@ -466,6 +472,7 @@ mod tests {
         }))
         .expect("liked playlist");
         assert_eq!(liked.special_type, 5);
+        assert!(liked.is_liked());
     }
 
     #[test]

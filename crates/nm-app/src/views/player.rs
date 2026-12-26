@@ -16,8 +16,8 @@ use crate::app::{App, AudioQuality, Element, Message, RepeatMode, ScrollArea};
 use crate::theme;
 use crate::visualizer::{Palette, VisualField, VisualToggle, VisualizerConfig};
 use crate::widgets::{
-    self, text, ICON_BACK, ICON_EXPAND, ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREV, ICON_QUEUE,
-    ICON_SHUFFLE, ICON_VOLUME, ICON_VOLUME_MUTE,
+    self, text, ICON_BACK, ICON_EXPAND, ICON_HEARTBEAT, ICON_NEXT, ICON_PAUSE, ICON_PLAY,
+    ICON_PREV, ICON_QUEUE, ICON_SHUFFLE, ICON_VOLUME, ICON_VOLUME_MUTE,
 };
 
 /// 播放条高度；Home 布局里按固定高度扣掉。
@@ -654,6 +654,13 @@ pub fn bar(app: &App) -> Element<'_> {
             theme::DIM,
             Message::CycleRepeat,
         ),
+        mode_icon_button(
+            ICON_HEARTBEAT,
+            app.player.heart_queue || app.player.heart_fetching,
+            BAR_CONTROL_ICON,
+            theme::DIM,
+            Message::ToggleHeartbeat,
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -918,6 +925,13 @@ pub fn page(app: &App) -> Element<'_> {
             PAGE_CONTROL_ICON,
             theme::DIM,
             Message::CycleRepeat,
+        ),
+        mode_icon_button(
+            ICON_HEARTBEAT,
+            app.player.heart_queue || app.player.heart_fetching,
+            PAGE_CONTROL_ICON,
+            theme::DIM,
+            Message::ToggleHeartbeat,
         ),
     ]
     .spacing(14)

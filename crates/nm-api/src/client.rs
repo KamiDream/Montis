@@ -428,6 +428,36 @@ impl NeteaseClient {
         self.complete_songs(songs).await
     }
 
+    /// 心动模式：以 `song_id` 为起点，结合「我喜欢的音乐」歌单（`playlist_id`）
+    /// 生成一批推荐歌曲。
+    ///
+    /// 接口只接受「我喜欢的音乐」（`specialType == 5`）的歌单 id；每次返回约
+    /// `count` 首，播到这批的队尾时用最后一首作为新起点继续拉下一批。
+    pub async fn heartbeat_songs(
+        &self,
+        song_id: u64,
+        playlist_id: u64,
+        count: u32,
+    ) -> Result<Vec<Song>> {
+        let body = self
+            .request(
+                "/weapi/playmode/intelligence/list",
+                heartbeat_payload(song_id, playlist_id, count),
+            )
+            .await?;
+
+        let code = code_of(&body);
+        if code != 200 {
+            return Err(ApiError::Api {
+                code,
+                message: message_of(&body),
+            });
+        }
+
+        let songs = parse_heartbeat_songs(&body);
+        self.complete_songs(songs).await
+    }
+
     /// 私人 FM 的单次请求（接口固定给 3 首）。
     async fn fm_batch(&self) -> Result<Vec<Song>> {
         let body = self.request("/weapi/v1/radio/get", json!({})).await?;
@@ -902,6 +932,44 @@ fn parse_fm_songs(body: &Value) -> Result<Vec<Song>> {
         .map_err(|error| ApiError::Decode(format!("私人FM格式异常：{error}")))
 }
 
+/// 心动模式的请求体：字段名与网易云客户端一致，值也按客户端习惯用字符串。
+/// `startMusicId` 决定从哪首歌开始滑，`playlistId` 只接受「我喜欢的音乐」。
+fn heartbeat_payload(song_id: u64, playlist_id: u64, count: u32) -> Value {
+    json!({
+        "songId": song_id.to_string(),
+        "type": "fromPlayOne",
+        "playlistId": playlist_id.to_string(),
+        "startMusicId": song_id.to_string(),
+        "count": count.max(1).to_string(),
+    })
+}
+
+/// 心动模式的歌曲列表：`data` 数组里每项可能是歌曲本身，也可能嵌套在 `songInfo` 里。
+/// 残缺项（没有 id / 名字）跳过，重复的 id 只保留第一次出现的位置。
+fn parse_heartbeat_songs(body: &Value) -> Vec<Song> {
+    let items = body
+        .pointer("/data/songs")
+        .or_else(|| body.get("data"))
+        .or_else(|| body.get("songs"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut songs = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
+    for item in items {
+        let raw = item.get("songInfo").unwrap_or(&item);
+        let Ok(song) = serde_json::from_value::<Song>(raw.clone()) else {
+            continue;
+        };
+        if song.id == 0 || song.name.trim().is_empty() || !seen.insert(song.id) {
+            continue;
+        }
+        songs.push(song);
+    }
+    songs
+}
+
 /// 歌手简介：优先 `briefDesc`，否则把 `introduction` 的各段拼起来。
 fn parse_artist_intro(body: &Value) -> String {
     if let Some(brief) = body.get("briefDesc").and_then(Value::as_str) {
@@ -1207,6 +1275,46 @@ mod tests {
 
         let empty = parse_fm_songs(&json!({ "code": 200 })).expect("empty");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn parses_heartbeat_songs_from_nested_and_flat_shapes() {
+        let body = json!({
+            "code": 200,
+            "data": [
+                {
+                    "songInfo": {
+                        "id": 1,
+                        "name": "甲",
+                        "ar": [{ "id": 2, "name": "歌手" }],
+                        "dt": 1000
+                    },
+                    "recommended": true
+                },
+                { "id": 2, "name": "乙" },
+                { "songInfo": { "id": 0, "name": "无效" } },
+                { "id": 1, "name": "重复" }
+            ]
+        });
+        let songs = parse_heartbeat_songs(&body);
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].id, 1);
+        assert_eq!(songs[0].name, "甲");
+        assert_eq!(songs[0].artist_names(), "歌手");
+        assert_eq!(songs[1].id, 2);
+        assert_eq!(songs[1].name, "乙");
+
+        assert!(parse_heartbeat_songs(&json!({ "code": 200 })).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_payload_matches_the_client_fields() {
+        let payload = heartbeat_payload(11, 22, 10);
+        assert_eq!(payload["songId"], json!("11"));
+        assert_eq!(payload["startMusicId"], json!("11"));
+        assert_eq!(payload["playlistId"], json!("22"));
+        assert_eq!(payload["type"], json!("fromPlayOne"));
+        assert_eq!(payload["count"], json!("10"));
     }
 
     #[test]

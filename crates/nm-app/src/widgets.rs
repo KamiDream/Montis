@@ -49,6 +49,8 @@ pub const ICON_DOWNLOADED: &[u8] = include_bytes!("../assets/downloaded.svg");
 pub const ICON_TRASH: &[u8] = include_bytes!("../assets/trash.svg");
 pub const ICON_FOLDER: &[u8] = include_bytes!("../assets/folder.svg");
 pub const ICON_BILIBILI: &[u8] = include_bytes!("../assets/bilibili.svg");
+pub const ICON_LOCATE: &[u8] = include_bytes!("../assets/locate.svg");
+pub const ICON_HEARTBEAT: &[u8] = include_bytes!("../assets/heartbeat.svg");
 
 /// 统一开启高级排版。
 ///

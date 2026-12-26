@@ -14,7 +14,7 @@ use crate::widgets::{self, text};
 /// 单行高度：36px 封面 + 上下各 7px 内边距，另留 2px 行间距。
 pub(crate) const ROW_HEIGHT: f32 = 52.0;
 /// 视口上下额外保留的行数，减少快速滚动时的空白。
-const OVERSCAN: usize = 8;
+pub(crate) const OVERSCAN: usize = 8;
 
 pub fn panel(app: &App) -> Element<'_> {
     // 头部固定，仅列表滚动；滚动偏移用于虚拟化只渲染可见行。
@@ -75,8 +75,13 @@ fn header(app: &App) -> Element<'_> {
     let summary = if total == 0 {
         "队列为空".to_string()
     } else {
+        let mode = if app.player.heart_queue {
+            " · 心动模式"
+        } else {
+            ""
+        };
         format!(
-            "{} 首 · 第 {} 首",
+            "{} 首 · 第 {} 首{mode}",
             total,
             app.player.index.min(total - 1) + 1
         )
@@ -85,6 +90,16 @@ fn header(app: &App) -> Element<'_> {
     let clear: Element<'_> = if total > 0 {
         mouse_area(text("清空队列").size(11).color(theme::DIM))
             .on_press(Message::QueueClear)
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    } else {
+        row![].into()
+    };
+
+    // 队列很长时一键回到正在播放的那一行。
+    let locate: Element<'_> = if total > 0 {
+        mouse_area(text("定位").size(11).color(theme::DIM))
+            .on_press(Message::LocateQueueTrack)
             .interaction(mouse::Interaction::Pointer)
             .into()
     } else {
@@ -110,7 +125,9 @@ fn header(app: &App) -> Element<'_> {
                 .interaction(mouse::Interaction::Pointer),
         ]
         .align_y(Alignment::Center),
-        row![mode_pills(app), horizontal_space(), clear,].align_y(Alignment::Center),
+        row![mode_pills(app), horizontal_space(), locate, clear]
+            .spacing(12)
+            .align_y(Alignment::Center),
     ]
     .spacing(10)
     .into()
@@ -118,6 +135,11 @@ fn header(app: &App) -> Element<'_> {
 
 fn mode_pills(app: &App) -> Element<'_> {
     let mode = app.player.mode;
+    let heart_label = if app.player.heart_fetching {
+        "心动…"
+    } else {
+        "心动"
+    };
 
     row![
         mode_pill(
@@ -131,6 +153,12 @@ fn mode_pills(app: &App) -> Element<'_> {
             mode.repeat.label(),
             mode.repeat != RepeatMode::Off,
             Message::CycleRepeat,
+        ),
+        mode_pill(
+            widgets::ICON_HEARTBEAT,
+            heart_label,
+            app.player.heart_queue || app.player.heart_fetching,
+            Message::ToggleHeartbeat,
         ),
     ]
     .spacing(5)
@@ -179,23 +207,34 @@ fn queue_list(app: &App) -> Element<'_> {
 
     // 用窗口高度估算可视行数；真实滚动偏移由 on_scroll 持续回传。
     let view_height = app.viewport.height.max(ROW_HEIGHT);
-    let (first, last, top, bottom) = visible_window(total, app.queue_scroll, view_height);
+    // 跳转目标与当前偏移可能短暂不一致（`scroll_to` 晚一拍落地），
+    // 两边的窗口都渲染，避免列表在这段时间里空白闪一下。
+    let mut anchors = vec![app.queue_scroll];
+    if let Some((target, _)) = app.queue_jump {
+        anchors.push(target);
+    }
+    let segments =
+        super::scroll_window::visible_segments(total, &anchors, view_height, ROW_HEIGHT, OVERSCAN);
 
-    // 行高固定，用占位空间补足屏幕外的行：无论渲染多少行，
+    // 行高固定，用占位空间补足屏幕外的行：无论渲染多少段，
     // 滚动内容的总高度都保持一致，滚动条不会因为虚拟化而跳动。
     let mut list = column![].width(Length::Fill);
-    if top > 0.0 {
-        list = list.push(vertical_space().height(top));
+    let mut rendered = 0usize;
+    for (first, last) in segments {
+        if first > rendered {
+            list = list.push(vertical_space().height((first - rendered) as f32 * ROW_HEIGHT));
+        }
+        for index in first..last {
+            list = list.push(
+                container(queue_row(app, index, &app.player.queue[index]))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(ROW_HEIGHT)),
+            );
+        }
+        rendered = last;
     }
-    for (index, song) in app.player.queue.iter().enumerate().take(last).skip(first) {
-        list = list.push(
-            container(queue_row(app, index, song))
-                .width(Length::Fill)
-                .height(Length::Fixed(ROW_HEIGHT)),
-        );
-    }
-    if bottom > 0.0 {
-        list = list.push(vertical_space().height(bottom));
+    if rendered < total {
+        list = list.push(vertical_space().height((total - rendered) as f32 * ROW_HEIGHT));
     }
     list.into()
 }
@@ -213,6 +252,7 @@ pub(crate) fn clamp_offset(total: usize, offset: f32, view_height: f32) -> f32 {
 }
 
 /// 计算虚拟化窗口：`(首个可见行, 结束行, 上方占位高度, 下方占位高度)`。
+#[cfg(test)]
 pub(crate) fn visible_window(
     total: usize,
     offset: f32,
@@ -297,10 +337,12 @@ fn queue_row<'a>(app: &'a App, index: usize, song: &'a Song) -> Element<'a> {
 
 fn cover<'a>(app: &'a App, url: &str, size: f32) -> Element<'a> {
     match app.covers.get(url) {
+        // 与歌曲行一致：缓存里的封面已经裁成正方形，用 `Fill` 避
+        // iced 0.13 wgpu 为超出边界的图片额外开裁剪图层。
         Some(handle) => image(handle.clone())
             .width(size)
             .height(size)
-            .content_fit(ContentFit::Cover)
+            .content_fit(ContentFit::Fill)
             .into(),
         None => container(text("♪").size(size * 0.4).color(theme::DIM2))
             .width(size)

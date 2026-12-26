@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use nm_api::{
     Album, ApiError, Artist, ArtistDetail, BiliFolder, BiliFolderPage, BiliUser, BilibiliClient,
     Creator, Lyrics, NeteaseClient, PlaylistDetail, PlaylistSummary, Profile, SearchPage, Song,
-    UserStats,
+    Source, UserStats,
 };
 use nm_audio::{Analyzer, Engine, SpectrumProcessor};
 use nm_core::{cookie_header, parse_cookie_input, AppPaths, BilibiliSession, Session};
@@ -211,6 +211,16 @@ impl<'de> Deserialize<'de> for PlayMode {
             },
         })
     }
+}
+
+/// 进入心动模式前的播放现场：退出时恢复原队列、播放历史与随机 / 循环设置。
+#[derive(Debug, Clone)]
+pub(crate) struct HeartbeatSnapshot {
+    pub(crate) queue: Vec<Song>,
+    pub(crate) index: usize,
+    pub(crate) history: Vec<usize>,
+    pub(crate) mode: PlayMode,
+    pub(crate) fm_queue: bool,
 }
 
 /// 可请求的音质档位，对应网易云 `song/url/v1` 的 `level` 参数。
@@ -550,6 +560,14 @@ pub(crate) struct PlayerState {
     pub(crate) fm_queue: bool,
     /// 正在为私人 FM 续歌，避免自动下一首反复发起请求。
     pub(crate) fm_fetching: bool,
+    /// 当前队列来自心动模式：播到队尾时自动续一批推荐。
+    pub(crate) heart_queue: bool,
+    /// 正在为心动模式拉取歌曲（首次开启或队尾续歌）。
+    pub(crate) heart_fetching: bool,
+    /// 心动模式使用的云端「我喜欢的音乐」歌单 id（接口的 `playlistId`）。
+    pub(crate) heart_playlist_id: u64,
+    /// 进入心动模式前的队列与播放模式：退出时恢复。
+    pub(crate) heart_previous: Option<HeartbeatSnapshot>,
     /// 连续自动跳过了多少首（VIP / 无版权）：换歌成功后清零。
     pub(crate) auto_skips: u8,
 }
@@ -582,6 +600,10 @@ impl PlayerState {
             pending_resume: None,
             fm_queue: false,
             fm_fetching: false,
+            heart_queue: false,
+            heart_fetching: false,
+            heart_playlist_id: 0,
+            heart_previous: None,
             auto_skips: 0,
         }
     }
@@ -693,6 +715,8 @@ pub enum Message {
     PlaylistSearchChanged(String),
     PlaylistSearchSubmit,
     PlaylistSearchClear,
+    /// 在歌单列表里滚到正在播放的歌曲（必要时清除搜索过滤）。
+    LocatePlayingTrack,
     /// 只用来让滚动条重新出现：不关心偏移的区域用它上报滚动。
     Scrolled(ScrollArea),
     ClosePlaylist,
@@ -716,6 +740,8 @@ pub enum Message {
     QueuePlay(usize),
     QueueRemove(usize),
     QueueClear,
+    /// 在队列面板里滚到正在播放的那一行。
+    LocateQueueTrack,
     ToggleShuffle,
     /// 随机播放当前歌单：确保随机已开启后从第一首开始。
     ShufflePlaylist,
@@ -788,6 +814,16 @@ pub enum Message {
     PlayAllFm,
     /// 队列播完后自动续上的下一批 FM 歌曲。
     FmMoreLoaded(Result<Vec<Song>, String>),
+    /// 开启 / 退出心动模式。
+    ToggleHeartbeat,
+    /// 心动模式首批歌曲加载完成（种子歌曲 + 歌单 id + 推荐结果）。
+    HeartbeatStarted {
+        seed: Song,
+        playlist_id: u64,
+        result: Result<Vec<Song>, String>,
+    },
+    /// 心动模式播到队尾后续上的一批推荐。
+    HeartbeatMoreLoaded(Result<Vec<Song>, String>),
     /// 打开歌手页（点击歌曲作者）。
     OpenArtist(u64),
     ArtistLoaded {
@@ -889,6 +925,8 @@ pub struct App {
     pub(crate) playlist: Option<PlaylistState>,
     /// 歌单歌曲列表的纵向滚动偏移（虚拟化只渲染可见行）。
     pub(crate) playlist_scroll: f32,
+    /// 正在进行的歌单跳转目标（与当前偏移一起渲染，避免跳转途中空白）。
+    pub(crate) playlist_jump: Option<(f32, Instant)>,
     pub(crate) player: PlayerState,
     /// 当前歌曲歌词（随切歌刷新）。
     pub(crate) lyrics: LyricsState,
@@ -974,6 +1012,8 @@ pub struct App {
     pub(crate) show_queue: bool,
     /// 队列面板纵向滚动偏移，用于虚拟化只渲染可见行。
     pub(crate) queue_scroll: f32,
+    /// 正在进行的队列跳转目标（`scroll_to` 尚未生效时先与当前偏移一起渲染）。
+    pub(crate) queue_jump: Option<(f32, Instant)>,
     /// 各区域最后一次滚动的时间：0.6 秒内滚过才画滚动条。
     scroll_touched: [Option<Instant>; ScrollArea::COUNT],
     /// 各区域滚动条的当前不透明度（0 = 隐藏）：出现 / 消失都走淡入淡出。
@@ -1024,6 +1064,16 @@ pub fn run() -> iced::Result {
 
     iced::application("Montis", App::update, App::view)
         .theme(|_| theme::app_theme())
+        // 清屏色跟随页面：正在播放页是深色，重绘繁忙时即使有一帧没画满，
+        // 露出的也是深色而不是刺眼的白色。
+        .style(|app, _| iced::application::Appearance {
+            background_color: if app.screen == Screen::NowPlaying {
+                theme::NIGHT
+            } else {
+                theme::BG
+            },
+            text_color: theme::FG,
+        })
         .settings(iced::Settings {
             id: Some("melody".to_string()),
             fonts,
@@ -1221,6 +1271,7 @@ impl App {
             library,
             playlist: None,
             playlist_scroll: 0.0,
+            playlist_jump: None,
             player,
             lyrics: LyricsState::default(),
             ring: RingScene::new(),
@@ -1265,6 +1316,7 @@ impl App {
             liked_transfer,
             show_queue,
             queue_scroll: 0.0,
+            queue_jump: None,
             scroll_touched: [None; ScrollArea::COUNT],
             scroll_fade: [0.0; ScrollArea::COUNT],
             covers: HashMap::new(),
@@ -1572,6 +1624,18 @@ impl App {
                         SCROLL_FADE_OUT
                     };
                     *fade = approach(*fade, target, dt * speed * rate);
+                }
+                // 跳转目标长时间没等到 on_scroll（被滚动范围钳制、或用户已手动滚走）就释放，
+                // 避免多渲染一段永远用不到的行。
+                if let Some((_, at)) = self.queue_jump {
+                    if now.duration_since(at) >= Duration::from_millis(1500) {
+                        self.queue_jump = None;
+                    }
+                }
+                if let Some((_, at)) = self.playlist_jump {
+                    if now.duration_since(at) >= Duration::from_millis(1500) {
+                        self.playlist_jump = None;
+                    }
                 }
                 let player_task = {
                     self.flush_seek();
@@ -1896,25 +1960,31 @@ impl App {
             }
             Message::PlaylistScrolled(offset) => {
                 self.touch_scroll(ScrollArea::TrackList);
-                self.playlist_scroll = offset;
-                self.ensure_playlist_covers(offset)
+                self.playlist_scroll = offset.max(0.0);
+                if let Some((target, _)) = self.playlist_jump {
+                    if (self.playlist_scroll - target).abs() <= views::home::TRACK_ROW_HEIGHT * 0.5
+                    {
+                        self.playlist_jump = None;
+                    }
+                }
+                self.ensure_playlist_covers(self.playlist_scroll)
             }
             Message::PlaylistSearchChanged(value) => {
                 if let Some(state) = &mut self.playlist {
                     state.search = value;
                 }
-                self.playlist_scroll = 0.0;
+                self.playlist_jump = Some((0.0, Instant::now()));
                 Task::batch([
                     self.ensure_playlist_search_coverage(),
-                    self.ensure_playlist_covers(0.0),
+                    self.ensure_playlist_covers(self.playlist_scroll),
                     scroll_playlist_to_top(),
                 ])
             }
             Message::PlaylistSearchSubmit => {
-                self.playlist_scroll = 0.0;
+                self.playlist_jump = Some((0.0, Instant::now()));
                 Task::batch([
                     self.ensure_playlist_search_coverage(),
-                    self.ensure_playlist_covers(0.0),
+                    self.ensure_playlist_covers(self.playlist_scroll),
                     scroll_playlist_to_top(),
                 ])
             }
@@ -1922,11 +1992,16 @@ impl App {
                 if let Some(state) = &mut self.playlist {
                     state.search.clear();
                 }
-                self.playlist_scroll = 0.0;
-                Task::batch([self.ensure_playlist_covers(0.0), scroll_playlist_to_top()])
+                self.playlist_jump = Some((0.0, Instant::now()));
+                Task::batch([
+                    self.ensure_playlist_covers(self.playlist_scroll),
+                    scroll_playlist_to_top(),
+                ])
             }
+            Message::LocatePlayingTrack => self.locate_playing_track(),
             Message::ClosePlaylist => {
                 self.playlist = None;
+                self.playlist_jump = None;
                 // 离开设置页时立刻把待落盘的偏好写下去，不用等去抖动计时器。
                 if self.settings_page {
                     self.flush_ui_settings();
@@ -2015,11 +2090,13 @@ impl App {
                 if tracks.is_empty() {
                     return Task::none();
                 }
+                // 先切到新队列（若在心动模式会退出并恢复之前的模式），再打开随机。
+                let task = self.play_from(tracks, 0);
                 if !self.player.mode.shuffle {
                     self.player.mode.shuffle = true;
                     self.mark_player_dirty();
                 }
-                self.play_from(tracks, 0)
+                task
             }
             Message::EnqueueSearchTrack(index) => {
                 let song = self.search.results.get(index).cloned();
@@ -2115,6 +2192,7 @@ impl App {
                     self.show_quality = false;
                     return self.restore_queue_view();
                 }
+                self.queue_jump = None;
                 Task::none()
             }
             Message::QueuePlay(index) => {
@@ -2146,15 +2224,24 @@ impl App {
                 self.player.index = 0;
                 self.player.history.clear();
                 self.queue_scroll = 0.0;
+                self.queue_jump = None;
                 self.stop_and_clear();
                 Task::none()
             }
+            Message::LocateQueueTrack => self.locate_queue_track(),
             Message::ToggleShuffle => {
+                // 心动模式是独立的播放来源：切到随机 / 循环时退出它，保留当前队列。
+                if self.drop_heartbeat() {
+                    self.show_toast("已退出心动模式");
+                }
                 self.player.mode.shuffle = !self.player.mode.shuffle;
                 self.mark_player_dirty();
                 Task::none()
             }
             Message::CycleRepeat => {
+                if self.drop_heartbeat() {
+                    self.show_toast("已退出心动模式");
+                }
                 self.player.mode.repeat = self.player.mode.repeat.next();
                 self.mark_player_dirty();
                 Task::none()
@@ -2162,6 +2249,12 @@ impl App {
             Message::QueueScrolled(offset) => {
                 self.touch_scroll(ScrollArea::Queue);
                 self.queue_scroll = offset.max(0.0);
+                // 跳转已经落地：目标窗口不再需要参与渲染。
+                if let Some((target, _)) = self.queue_jump {
+                    if (self.queue_scroll - target).abs() <= views::queue::ROW_HEIGHT * 0.5 {
+                        self.queue_jump = None;
+                    }
+                }
                 self.ensure_queue_covers(self.queue_scroll)
             }
             Message::Scrolled(area) => {
@@ -2629,6 +2722,13 @@ impl App {
                     }
                 }
             }
+            Message::ToggleHeartbeat => self.toggle_heartbeat(),
+            Message::HeartbeatStarted {
+                seed,
+                playlist_id,
+                result,
+            } => self.heartbeat_started(seed, playlist_id, result),
+            Message::HeartbeatMoreLoaded(result) => self.heartbeat_more_loaded(result),
             Message::OpenArtist(id) => self.open_artist(id),
             Message::CloseArtist => {
                 let from_player = self.artist.as_ref().is_some_and(|state| state.from_player);
@@ -3265,18 +3365,82 @@ impl App {
 
             let filtered = views::home::filtered_track_indices(state, detail);
             let total = filtered.as_ref().map_or(detail.tracks.len(), Vec::len);
-            let (first, last) = playlist_window(self.viewport.height, offset, total);
-            (first..last)
-                .map(|position| {
+            let mut anchors = vec![offset];
+            if let Some((target, _)) = self.playlist_jump {
+                anchors.push(target);
+            }
+            let view_height = self.viewport.height.max(views::home::TRACK_ROW_HEIGHT);
+            let segments = views::scroll_window::visible_segments(
+                total,
+                &anchors,
+                view_height,
+                views::home::TRACK_ROW_HEIGHT,
+                views::home::TRACK_OVERSCAN,
+            );
+            let mut covers = Vec::new();
+            for (first, last) in segments {
+                for position in first..last {
                     let index = filtered
                         .as_ref()
                         .map_or(position, |indices| indices[position]);
-                    detail.tracks[index].cover(96)
-                })
-                .collect::<Vec<_>>()
+                    covers.push(detail.tracks[index].cover(96));
+                }
+            }
+            covers
         };
 
         self.ensure_covers(covers)
+    }
+
+    /// 在当前歌单列表里定位正在播放的歌曲：必要时清除搜索过滤，
+    /// 把对应行滚到列表上方并预取周边封面。
+    fn locate_playing_track(&mut self) -> Task<Message> {
+        let Some(current_id) = self.player.current.as_ref().map(|song| song.id) else {
+            self.show_toast("当前没有正在播放的歌曲");
+            return Task::none();
+        };
+
+        let Some(state) = self.playlist.as_ref() else {
+            return Task::none();
+        };
+        let Some(detail) = state.detail.as_ref() else {
+            return Task::none();
+        };
+
+        let (position, total, clear_search) = playing_track_position(state, detail, current_id);
+        // 歌曲可能还没拉回来：补全中的歌单 / 还有下一页的收藏夹。
+        let pending = state.filling
+            || state.bili_busy
+            || state.bili_has_more
+            || !detail.missing_track_ids().is_empty();
+
+        if clear_search {
+            if let Some(state) = &mut self.playlist {
+                state.search.clear();
+            }
+        }
+
+        let Some(position) = position else {
+            if pending {
+                self.show_toast("正在播放的歌曲还在加载，请稍后再试");
+            } else {
+                self.show_toast("正在播放的歌曲不在当前列表中");
+            }
+            return Task::none();
+        };
+
+        let offset =
+            views::scroll_window::locate_offset(position, total, views::home::TRACK_ROW_HEIGHT);
+        self.playlist_jump = Some((offset, Instant::now()));
+        self.touch_scroll(ScrollArea::TrackList);
+
+        Task::batch([
+            scrollable::scroll_to(
+                scrollable::Id::new(views::home::PLAYLIST_SCROLL_ID),
+                scrollable::AbsoluteOffset { x: 0.0, y: offset },
+            ),
+            self.ensure_playlist_covers(self.playlist_scroll),
+        ])
     }
 
     /// 拉取每日推荐；演示模式直接用示例歌曲。
@@ -3507,6 +3671,7 @@ impl App {
             search: String::new(),
         });
         self.playlist_scroll = 0.0;
+        self.playlist_jump = None;
         self.settings_page = false;
         self.about_page = false;
         self.search_page = false;
@@ -3736,6 +3901,7 @@ impl App {
             search: String::new(),
         });
         self.playlist_scroll = 0.0;
+        self.playlist_jump = None;
         self.settings_page = false;
         self.about_page = false;
         self.search_page = false;
@@ -3765,6 +3931,7 @@ impl App {
     fn open_bili_folder(&mut self, id: u64) -> Task<Message> {
         self.playlist = Some(PlaylistState::bilibili(id));
         self.playlist_scroll = 0.0;
+        self.playlist_jump = None;
         self.settings_page = false;
         self.about_page = false;
         self.search_page = false;
@@ -4172,6 +4339,7 @@ impl App {
             search: String::new(),
         });
         self.playlist_scroll = 0.0;
+        self.playlist_jump = None;
         self.settings_page = false;
         self.about_page = false;
         self.search_page = false;
@@ -4296,20 +4464,43 @@ impl App {
     fn restore_queue_view(&mut self) -> Task<Message> {
         let total = self.player.queue.len();
         let view_height = self.viewport.height.max(views::queue::ROW_HEIGHT);
-        self.queue_scroll = views::queue::clamp_offset(total, self.queue_scroll, view_height);
+        let target = views::queue::clamp_offset(total, self.queue_scroll, view_height);
 
         let restore = scrollable::scroll_to(
             views::queue::list_id(),
-            scrollable::AbsoluteOffset {
-                x: 0.0,
-                y: self.queue_scroll,
-            },
+            scrollable::AbsoluteOffset { x: 0.0, y: target },
         );
 
+        // `scroll_to` 要晚一拍才生效，这期间仍按当前偏移渲染；把目标位置也纳入
+        // 渲染窗口，滚动落地前列表不会因为行号对不上而空白闪一下。
+        self.queue_jump = Some((target, Instant::now()));
         Task::batch([restore, self.ensure_queue_covers(self.queue_scroll)])
     }
 
+    /// 在队列面板里定位正在播放的那一行：靠上对齐并预取周边封面。
+    fn locate_queue_track(&mut self) -> Task<Message> {
+        let total = self.player.queue.len();
+        if total == 0 {
+            return Task::none();
+        }
+
+        let index = self.player.index.min(total - 1);
+        let offset = views::scroll_window::locate_offset(index, total, views::queue::ROW_HEIGHT);
+        self.queue_jump = Some((offset, Instant::now()));
+        self.touch_scroll(ScrollArea::Queue);
+
+        Task::batch([
+            scrollable::scroll_to(
+                views::queue::list_id(),
+                scrollable::AbsoluteOffset { x: 0.0, y: offset },
+            ),
+            self.ensure_queue_covers(self.queue_scroll),
+        ])
+    }
+
     /// 只预取队列当前可见窗口附近的封面，避免超大队列一次性发起过多请求。
+    ///
+    /// 跳转未落地时当前偏移与目标偏移会同时参与渲染，两边可见行的封面都要预取。
     fn ensure_queue_covers(&mut self, offset: f32) -> Task<Message> {
         let total = self.player.queue.len();
         if total == 0 {
@@ -4317,11 +4508,25 @@ impl App {
         }
 
         let view_height = self.viewport.height.max(views::queue::ROW_HEIGHT);
-        let (first, last, ..) = views::queue::visible_window(total, offset, view_height);
-        let covers = self.player.queue[first..last]
-            .iter()
-            .map(|song| song.cover(96))
-            .collect();
+        let mut anchors = vec![offset];
+        if let Some((target, _)) = self.queue_jump {
+            anchors.push(target);
+        }
+        let segments = views::scroll_window::visible_segments(
+            total,
+            &anchors,
+            view_height,
+            views::queue::ROW_HEIGHT,
+            views::queue::OVERSCAN,
+        );
+        let mut covers = Vec::new();
+        for (first, last) in segments {
+            covers.extend(
+                self.player.queue[first..last]
+                    .iter()
+                    .map(|song| song.cover(96)),
+            );
+        }
         self.ensure_covers(covers)
     }
 
@@ -4329,6 +4534,10 @@ impl App {
     fn play_from(&mut self, songs: Vec<Song>, index: usize) -> Task<Message> {
         if songs.is_empty() || index >= songs.len() {
             return Task::none();
+        }
+        // 从心动模式切到普通队列：恢复进入前的随机 / 循环设置，丢弃心动现场。
+        if let Some(previous) = self.take_heartbeat() {
+            self.player.mode = previous.mode;
         }
         self.player.queue = songs;
         self.player.index = index;
@@ -4348,6 +4557,283 @@ impl App {
         let task = self.play_from(songs, index);
         self.player.fm_queue = true;
         task
+    }
+
+    /// 云端「我喜欢的音乐」歌单 id：心动模式接口只接受这个歌单。
+    fn liked_playlist_id(&self) -> Option<u64> {
+        find_liked_playlist_id(&self.library.playlists)
+    }
+
+    /// 心动模式的起点：优先正在播放的网易云歌曲，否则从当前打开的
+    /// 「我喜欢的音乐」页里随机挑一首。
+    fn heartbeat_seed(&self, playlist_id: u64) -> Option<Song> {
+        if let Some(current) = self
+            .player
+            .current
+            .as_ref()
+            .filter(|song| is_heartbeat_seed(song))
+        {
+            return Some(current.clone());
+        }
+
+        let detail = self
+            .playlist
+            .as_ref()
+            .filter(|state| {
+                state.id == playlist_id
+                    && !state.local_liked
+                    && !state.local_downloads
+                    && !state.bilibili
+            })
+            .and_then(|state| state.detail.as_ref())?;
+        let candidates: Vec<&Song> = detail
+            .tracks
+            .iter()
+            .filter(|song| is_heartbeat_seed(song))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(candidates[rand::thread_rng().gen_range(0..candidates.len())].clone())
+    }
+
+    /// 切换心动模式：未开启时开启，已开启时退出并恢复进入前的队列。
+    fn toggle_heartbeat(&mut self) -> Task<Message> {
+        if self.player.heart_queue {
+            return self.stop_heartbeat();
+        }
+        if self.player.heart_fetching {
+            return Task::none();
+        }
+
+        if self.demo {
+            let playlist_id = self.liked_playlist_id().unwrap_or(0);
+            let seed = self
+                .player
+                .current
+                .clone()
+                .filter(|song| is_heartbeat_seed(song))
+                .or_else(|| demo_songs().into_iter().next())
+                .unwrap_or_default();
+            self.player.heart_fetching = true;
+            return self.heartbeat_started(seed, playlist_id, Ok(demo_songs()));
+        }
+
+        if self.profile.is_none() {
+            self.show_toast("心动模式需要网易云账号，请先登录网易云。");
+            return Task::none();
+        }
+        let Some(playlist_id) = self.liked_playlist_id() else {
+            self.show_toast("没有找到云端的「我喜欢的音乐」歌单，请刷新歌单后重试。");
+            return Task::none();
+        };
+        let Some(seed) = self.heartbeat_seed(playlist_id) else {
+            self.show_toast("先播放一首网易云歌曲，再开启心动模式。");
+            return Task::none();
+        };
+
+        self.player.heart_fetching = true;
+        let seed_id = seed.id;
+        Task::perform(
+            load_heartbeat_songs(self.client.clone(), seed_id, playlist_id),
+            move |result| Message::HeartbeatStarted {
+                seed: seed.clone(),
+                playlist_id,
+                result,
+            },
+        )
+    }
+
+    /// 心动模式首批歌曲回来：构建「种子 + 推荐」队列并开始播放。
+    fn heartbeat_started(
+        &mut self,
+        seed: Song,
+        playlist_id: u64,
+        result: Result<Vec<Song>, String>,
+    ) -> Task<Message> {
+        // 请求期间已经切歌 / 退出登录 / 用户换了别的队列：丢弃过期结果。
+        if !self.player.heart_fetching {
+            return Task::none();
+        }
+        self.player.heart_fetching = false;
+
+        let songs = match result {
+            Ok(songs) => songs,
+            Err(error) => {
+                self.show_toast(format!("开启心动模式失败：{error}"));
+                return Task::none();
+            }
+        };
+        let queue = heartbeat_queue(seed, songs);
+        if queue.len() <= 1 {
+            self.show_toast("心动模式暂时没有推荐歌曲，稍后再试。");
+            return Task::none();
+        }
+
+        // 已经不是心动模式时保存之前的播放现场；重复开启时保留最早的现场。
+        if !self.player.heart_queue {
+            self.player.heart_previous = Some(HeartbeatSnapshot {
+                queue: std::mem::take(&mut self.player.queue),
+                index: self.player.index,
+                history: std::mem::take(&mut self.player.history),
+                mode: self.player.mode,
+                fm_queue: self.player.fm_queue,
+            });
+        }
+        self.player.queue = queue;
+        self.player.index = 0;
+        self.player.history.clear();
+        // 心动模式按顺序播放，播到队尾自动续歌；退出时恢复原来的随机 / 循环设置。
+        self.player.mode = PlayMode {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+        };
+        self.player.fm_queue = false;
+        self.player.fm_fetching = false;
+        self.player.heart_queue = true;
+        self.player.heart_playlist_id = playlist_id;
+        self.player.auto_skips = 0;
+        self.player.error = None;
+        self.mark_player_dirty();
+
+        let covers: Vec<String> = self
+            .player
+            .queue
+            .iter()
+            .map(|song| song.cover(96))
+            .collect();
+
+        // 种子就是正在播放的那首：不打断当前播放，只把队列换成心动模式队列。
+        let keep_playing = self
+            .player
+            .current
+            .as_ref()
+            .is_some_and(|current| current.id == self.player.queue[0].id);
+        self.show_toast("已开启心动模式");
+        if keep_playing {
+            self.ensure_covers(covers)
+        } else {
+            Task::batch([self.start_current(), self.ensure_covers(covers)])
+        }
+    }
+
+    /// 心动模式播到队尾：用队尾歌曲作为新种子继续拉一批推荐。
+    fn refill_heart(&mut self) -> Task<Message> {
+        if !self.player.heart_queue || self.player.heart_fetching {
+            return Task::none();
+        }
+        let Some(seed_id) = self
+            .player
+            .queue
+            .last()
+            .filter(|song| is_heartbeat_seed(song))
+            .map(|song| song.id)
+        else {
+            return self.stop_heartbeat_with("心动模式没有可用的续歌种子了");
+        };
+        self.player.heart_fetching = true;
+
+        if self.demo {
+            self.player.heart_fetching = false;
+            return self.switch_to(0);
+        }
+
+        // 续歌期间进度条显示加载光效，同时挡住重复触发自动下一首。
+        self.player.loading = true;
+        let playlist_id = self.player.heart_playlist_id;
+        Task::perform(
+            load_heartbeat_songs(self.client.clone(), seed_id, playlist_id),
+            Message::HeartbeatMoreLoaded,
+        )
+    }
+
+    /// 心动模式续歌结果：接在队尾（去重）并直接播第一首新歌。
+    fn heartbeat_more_loaded(&mut self, result: Result<Vec<Song>, String>) -> Task<Message> {
+        let was_fetching = self.player.heart_fetching && self.player.heart_queue;
+        self.player.heart_fetching = false;
+        if was_fetching {
+            self.player.loading = false;
+        }
+        if !self.player.heart_queue {
+            return Task::none();
+        }
+        match result {
+            Ok(songs) => {
+                let Some(start) = append_unique(&mut self.player.queue, songs) else {
+                    return self.stop_heartbeat_with("心动模式暂时没有更多推荐歌曲了");
+                };
+                let covers = self.player.queue[start..]
+                    .iter()
+                    .map(|song| song.cover(96))
+                    .collect();
+                self.player.index = start;
+                self.mark_player_dirty();
+                Task::batch([self.start_current(), self.ensure_covers(covers)])
+            }
+            Err(error) => self.stop_heartbeat_with(format!("心动模式续歌失败：{error}")),
+        }
+    }
+
+    /// 用户主动退出心动模式：恢复进入前的队列、播放历史与随机 / 循环设置。
+    fn stop_heartbeat(&mut self) -> Task<Message> {
+        if !self.player.heart_queue {
+            return Task::none();
+        }
+        let previous = self.take_heartbeat();
+        self.player.fm_queue = false;
+        self.show_toast("已退出心动模式");
+
+        let Some(previous) = previous else {
+            self.mark_player_dirty();
+            return Task::none();
+        };
+        self.player.mode = previous.mode;
+        if previous.queue.is_empty() {
+            self.mark_player_dirty();
+            return Task::none();
+        }
+
+        self.player.queue = previous.queue;
+        self.player.index = previous.index.min(self.player.queue.len() - 1);
+        self.player.history = previous.history;
+        self.player.fm_queue = previous.fm_queue;
+        self.player.auto_skips = 0;
+        self.mark_player_dirty();
+        self.start_current()
+    }
+
+    /// 心动模式自行结束（没有更多推荐 / 续歌失败）：保留当前队列，只收起模式。
+    fn stop_heartbeat_with(&mut self, message: impl Into<String>) -> Task<Message> {
+        if let Some(previous) = self.take_heartbeat() {
+            self.player.mode = previous.mode;
+        }
+        self.mark_player_dirty();
+        self.show_toast(message);
+        Task::none()
+    }
+
+    /// 清掉心动模式状态并返回进入前的现场；句柄为空时丢弃（切歌 / 退出登录）。
+    fn take_heartbeat(&mut self) -> Option<HeartbeatSnapshot> {
+        let was_heart = self.player.heart_queue;
+        let was_fetching = self.player.heart_fetching;
+        self.player.heart_queue = false;
+        self.player.heart_fetching = false;
+        self.player.heart_playlist_id = 0;
+        if was_heart && was_fetching {
+            self.player.loading = false;
+        }
+        self.player.heart_previous.take()
+    }
+
+    /// 切到随机 / 循环时退出心动模式：丢弃旧队列现场，保留当前队列。
+    /// 返回是否原本就在心动模式（或正在开启）。
+    fn drop_heartbeat(&mut self) -> bool {
+        let active = self.player.heart_queue || self.player.heart_fetching;
+        if !active {
+            return false;
+        }
+        self.take_heartbeat();
+        true
     }
 
     /// 把一首歌插到当前播放项后面（「添加到下一首」）；当前没有歌曲时直接开始播放。
@@ -4391,6 +4877,9 @@ impl App {
         self.player.pending_resume = None;
         self.player.pause_after_load = false;
         self.player.loaded_quality.clear();
+        if let Some(previous) = self.take_heartbeat() {
+            self.player.mode = previous.mode;
+        }
         self.player.fm_queue = false;
         self.player.fm_fetching = false;
         self.player.auto_skips = 0;
@@ -4550,7 +5039,7 @@ impl App {
     fn next_track(&mut self) -> Task<Message> {
         match next_index(self.player.mode, self.player.queue.len(), self.player.index) {
             Some(next) => self.switch_to(next),
-            None => self.refill_fm(),
+            None => self.refill_auto_queue(),
         }
     }
 
@@ -4560,7 +5049,16 @@ impl App {
         self.player.auto_skips = 0;
         match skip_index(self.player.mode, self.player.queue.len(), self.player.index) {
             Some(next) => self.switch_to(next),
-            None => self.refill_fm(),
+            None => self.refill_auto_queue(),
+        }
+    }
+
+    /// 队列播到队尾时按来源自动续歌：私人 FM 或心动模式。
+    fn refill_auto_queue(&mut self) -> Task<Message> {
+        if self.player.heart_queue {
+            self.refill_heart()
+        } else {
+            self.refill_fm()
         }
     }
 
@@ -4585,10 +5083,12 @@ impl App {
     /// VIP / 购买 / 无版权歌曲：不报错，直接切到下一首并弹一个悬浮提示。
     fn auto_skip(&mut self, reason: String) -> Task<Message> {
         let next = skip_index(self.player.mode, self.player.queue.len(), self.player.index);
-        let fm_refill = next.is_none() && self.player.fm_queue && !self.player.fm_fetching;
+        let can_refill = next.is_none()
+            && ((self.player.fm_queue && !self.player.fm_fetching)
+                || (self.player.heart_queue && !self.player.heart_fetching));
 
         // 队列已经到头：没有可跳的下一首，只能把原因告诉用户。
-        if next.is_none() && !fm_refill {
+        if next.is_none() && !can_refill {
             self.player.auto_skips = 0;
             self.player.error = Some(format!("{reason}队列里也没有下一首可播放的歌曲。"));
             return Task::none();
@@ -4618,7 +5118,7 @@ impl App {
 
         match next {
             Some(next) => self.switch_to(next),
-            None => self.refill_fm(),
+            None => self.refill_auto_queue(),
         }
     }
 
@@ -4828,6 +5328,9 @@ impl App {
         self.player.loaded_quality.clear();
         self.player.fm_queue = false;
         self.player.fm_fetching = false;
+        if let Some(previous) = self.take_heartbeat() {
+            self.player.mode = previous.mode;
+        }
         self.player.auto_skips = 0;
         self.player.spectrum = vec![0.0; BAND_COUNT];
         self.player.processor.reset(Some(BAND_COUNT));
@@ -5322,6 +5825,26 @@ fn insert_after_current(
     position
 }
 
+/// 心动模式的种子必须是网易云歌曲：排除哔哩哔哩与本地文件（二者都带最高位）。
+fn is_heartbeat_seed(song: &Song) -> bool {
+    song.id != 0 && song.source == Source::Netease && !nm_api::is_bilibili_id(song.id)
+}
+
+/// 心动模式的初始队列：种子在最前，后面按接口顺序接推荐并去重。
+fn heartbeat_queue(seed: Song, songs: Vec<Song>) -> Vec<Song> {
+    let mut queue = vec![seed];
+    append_unique(&mut queue, songs);
+    queue
+}
+
+/// 云端「我喜欢的音乐」歌单 id（`specialType == 5`）；心动模式只接受这个歌单。
+fn find_liked_playlist_id(playlists: &[PlaylistSummary]) -> Option<u64> {
+    playlists
+        .iter()
+        .find(|item| item.id != 0 && item.is_liked())
+        .map(|item| item.id)
+}
+
 /// 把一批新歌曲接到列表尾部，跳过已经存在的歌（FM 续歌 / 歌手页翻页共用）。
 /// 返回新歌第一首的下标；一首新歌都没有时返回 `None`。
 fn append_unique(queue: &mut Vec<Song>, songs: Vec<Song>) -> Option<usize> {
@@ -5540,6 +6063,8 @@ async fn load_daily_songs(client: NeteaseClient) -> Result<Vec<Song>, String> {
 
 /// 一次取 12 首就够撑满页面；接口每次只给 3 首，内部会多拉几轮。
 const FM_BATCH: u32 = 12;
+/// 心动模式每批请求的歌曲数。
+const HEART_BATCH: u32 = 10;
 /// 歌手页每次加载的歌曲数（接口实测支持 200，这里取 100 控制渲染量）。
 const ARTIST_PAGE: u32 = 100;
 
@@ -5566,6 +6091,17 @@ async fn load_artist_songs(
 async fn load_fm_songs(client: NeteaseClient) -> Result<Vec<Song>, String> {
     client
         .personal_fm(FM_BATCH)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_heartbeat_songs(
+    client: NeteaseClient,
+    seed_id: u64,
+    playlist_id: u64,
+) -> Result<Vec<Song>, String> {
+    client
+        .heartbeat_songs(seed_id, playlist_id, HEART_BATCH)
         .await
         .map_err(|error| error.to_string())
 }
@@ -5721,6 +6257,44 @@ fn playlist_window(viewport_height: f32, offset: f32, total: usize) -> (usize, u
         views::home::TRACK_OVERSCAN,
     );
     (first, last)
+}
+
+/// 在（可能经过搜索过滤的）歌单里找正在播放歌曲的行号。
+///
+/// 返回 `(行号, 列表总行数, 是否需要清空搜索)`。关键词把目标歌筛掉时，
+/// 会返回完整列表里的行号，并把 `clear_search` 置为 `true`。
+fn playing_track_position(
+    state: &PlaylistState,
+    detail: &PlaylistDetail,
+    song_id: u64,
+) -> (Option<usize>, usize, bool) {
+    let keyword_empty = state.search.trim().is_empty();
+    let filtered = views::home::filtered_track_indices(state, detail);
+    let mut position = if keyword_empty {
+        detail.tracks.iter().position(|song| song.id == song_id)
+    } else {
+        filtered.as_ref().and_then(|indices| {
+            indices
+                .iter()
+                .position(|&index| detail.tracks[index].id == song_id)
+        })
+    };
+
+    let mut clear_search = false;
+    if position.is_none() && !keyword_empty {
+        if let Some(index) = detail.tracks.iter().position(|song| song.id == song_id) {
+            position = Some(index);
+            clear_search = true;
+        }
+    }
+
+    let total = if clear_search || keyword_empty {
+        detail.tracks.len()
+    } else {
+        filtered.as_ref().map_or(detail.tracks.len(), Vec::len)
+    };
+
+    (position, total, clear_search)
 }
 
 /// 歌单内搜索关键词变化后，把歌单列表滚回顶部。
@@ -6374,6 +6948,49 @@ mod queue_tests {
     }
 
     #[test]
+    fn heartbeat_queue_puts_the_seed_first_and_dedups() {
+        let queue = heartbeat_queue(song(1), queue(&[1, 2, 2, 3]));
+        assert_eq!(ids(&queue), [1, 2, 3]);
+    }
+
+    #[test]
+    fn heartbeat_seed_rejects_local_and_bilibili_ids() {
+        assert!(is_heartbeat_seed(&song(1)));
+        assert!(!is_heartbeat_seed(&song(0)));
+        assert!(!is_heartbeat_seed(&Song {
+            id: nm_api::bilibili_song_id(1),
+            ..Song::default()
+        }));
+        assert!(!is_heartbeat_seed(&Song {
+            id: 1,
+            source: Source::Bilibili,
+            ..Song::default()
+        }));
+        assert!(!is_heartbeat_seed(&Song {
+            id: (1 << 63) | 7,
+            ..Song::default()
+        }));
+    }
+
+    #[test]
+    fn finds_the_cloud_liked_playlist_id() {
+        let playlists = vec![
+            PlaylistSummary {
+                id: 10,
+                special_type: 0,
+                ..PlaylistSummary::default()
+            },
+            PlaylistSummary {
+                id: 20,
+                special_type: 5,
+                ..PlaylistSummary::default()
+            },
+        ];
+        assert_eq!(find_liked_playlist_id(&playlists), Some(20));
+        assert_eq!(find_liked_playlist_id(&[]), None);
+    }
+
+    #[test]
     fn toast_fades_in_holds_then_fades_out() {
         assert_eq!(toast_opacity(Duration::ZERO), 0.0);
         assert!((toast_opacity(Duration::from_millis(80)) - 0.5).abs() < 0.01);
@@ -6419,5 +7036,88 @@ mod scroll_tests {
         assert!(scroll_recent(Some(now), now));
         // 停下来超过 0.6 秒：重新隐藏。
         assert!(!scroll_recent(Some(stale), now));
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    fn song(id: u64, name: &str) -> Song {
+        Song {
+            id,
+            name: name.to_string(),
+            ..Song::default()
+        }
+    }
+
+    fn playlist(tracks: Vec<Song>, search: &str) -> (PlaylistState, PlaylistDetail) {
+        let detail = PlaylistDetail {
+            track_count: tracks.len() as u64,
+            tracks,
+            ..PlaylistDetail::default()
+        };
+        let state = PlaylistState {
+            id: 1,
+            detail: None,
+            busy: false,
+            error: None,
+            filling: false,
+            local_liked: false,
+            local_downloads: false,
+            bilibili: false,
+            bili_page: 0,
+            bili_has_more: false,
+            bili_busy: false,
+            search: search.to_string(),
+        };
+        (state, detail)
+    }
+
+    #[test]
+    fn finds_the_song_without_a_search_filter() {
+        let (state, detail) = playlist(vec![song(1, "A"), song(2, "B"), song(3, "C")], "");
+        assert_eq!(
+            playing_track_position(&state, &detail, 2),
+            (Some(1), 3, false)
+        );
+        assert_eq!(
+            playing_track_position(&state, &detail, 99),
+            (None, 3, false)
+        );
+    }
+
+    #[test]
+    fn uses_the_filtered_position_when_the_song_matches() {
+        let (state, detail) = playlist(
+            vec![song(1, "Love"), song(2, "Rain"), song(3, "Lovely")],
+            "love",
+        );
+        // 过滤后只剩第 0、2 首，正在播放的第 3 首排在过滤列表第 1 行。
+        assert_eq!(
+            playing_track_position(&state, &detail, 3),
+            (Some(1), 2, false)
+        );
+    }
+
+    #[test]
+    fn clears_the_filter_when_it_hides_the_playing_song() {
+        let (state, detail) = playlist(
+            vec![song(1, "Love"), song(2, "Rain"), song(3, "Lovely")],
+            "rain",
+        );
+        assert_eq!(
+            playing_track_position(&state, &detail, 1),
+            (Some(0), 3, true)
+        );
+    }
+
+    #[test]
+    fn reports_missing_songs_without_clearing_the_filter() {
+        let (state, detail) = playlist(vec![song(1, "Love"), song(2, "Rain")], "love");
+        assert_eq!(
+            playing_track_position(&state, &detail, 99),
+            (None, 1, false)
+        );
     }
 }

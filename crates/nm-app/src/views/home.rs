@@ -2263,6 +2263,38 @@ fn playlist_header<'a>(
         );
     }
 
+    // 云端「我喜欢的音乐」：心动模式以当前歌曲（或歌单里随机一首）为起点，
+    // 混入推荐歌曲并在队尾自动续歌。
+    if is_cloud_liked_playlist(app, state) {
+        let active = app.player.heart_queue && app.player.heart_playlist_id == state.id;
+        let busy = app.player.heart_fetching && !app.player.heart_queue;
+        let color = if active || busy {
+            iced::Color::WHITE
+        } else {
+            theme::ACCENT_DARK
+        };
+        let label = if busy {
+            "开启中…"
+        } else if active {
+            "退出心动"
+        } else {
+            "心动模式"
+        };
+        actions = actions.push(
+            button(
+                row![
+                    widgets::svg_icon(widgets::ICON_HEARTBEAT, 11.0, color),
+                    text(label).size(12).color(color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::ToggleHeartbeat)
+            .padding(Padding::from([9, 16]))
+            .style(theme::soft_accent_button(active || busy)),
+        );
+    }
+
     // 本地收藏可以备份 / 迁移：导出到 JSON，或从 JSON 合并回来。
     if local {
         actions = actions.push(
@@ -2405,6 +2437,18 @@ fn playlist_header<'a>(
     .into()
 }
 
+/// 当前打开的是不是云端「我喜欢的音乐」歌单（心动模式只接受这种歌单）。
+fn is_cloud_liked_playlist(app: &App, state: &PlaylistState) -> bool {
+    !state.local_liked
+        && !state.local_downloads
+        && !state.bilibili
+        && app
+            .library
+            .playlists
+            .iter()
+            .any(|item| item.id == state.id && item.is_liked())
+}
+
 /// 列表卡片顶部的表头：跟着卡片一起收圆角，否则会盖掉上面两个圆角。
 fn list_header<'a>(content: Element<'a>) -> Element<'a> {
     container(content)
@@ -2468,9 +2512,15 @@ fn track_list<'a>(
     let total = filtered.as_ref().map_or(detail.tracks.len(), Vec::len);
 
     let view_height = app.viewport.height.max(TRACK_ROW_HEIGHT);
-    let (first, last, top, bottom) = scroll_window::visible_window(
+    // 跳转目标与当前偏移短暂不一致时，两边的可见行都要渲染，
+    // 否则 `scroll_to` 落地前列表会空白闪一下。
+    let mut anchors = vec![app.playlist_scroll];
+    if let Some((target, _)) = app.playlist_jump {
+        anchors.push(target);
+    }
+    let segments = scroll_window::visible_segments(
         total,
-        app.playlist_scroll,
+        &anchors,
         view_height,
         TRACK_ROW_HEIGHT,
         TRACK_OVERSCAN,
@@ -2479,32 +2529,36 @@ fn track_list<'a>(
     // 行高固定，用占位空间补足屏幕外的行：总高度恒等于「总行数 × 行高」，
     // 所以再长的歌单（几千首）也只渲染看得见的那几十行。
     let mut rows = column![].spacing(0);
-    if top > 0.0 {
-        rows = rows.push(vertical_space().height(top));
+    let mut rendered = 0usize;
+    for (first, last) in segments {
+        if first > rendered {
+            rows = rows.push(vertical_space().height((first - rendered) as f32 * TRACK_ROW_HEIGHT));
+        }
+        for position in first..last {
+            let index = filtered
+                .as_ref()
+                .map_or(position, |indices| indices[position]);
+            let song = &detail.tracks[index];
+            rows = rows.push(
+                container(column![
+                    song_row(
+                        app,
+                        index,
+                        song,
+                        Message::PlayPlaylistTrack(index),
+                        Message::EnqueuePlaylistTrack(index),
+                        state.local_downloads,
+                    ),
+                    widgets::soft_rule(),
+                ])
+                .width(Length::Fill)
+                .height(Length::Fixed(TRACK_ROW_HEIGHT)),
+            );
+        }
+        rendered = last;
     }
-    for position in first..last {
-        let index = filtered
-            .as_ref()
-            .map_or(position, |indices| indices[position]);
-        let song = &detail.tracks[index];
-        rows = rows.push(
-            container(column![
-                song_row(
-                    app,
-                    index,
-                    song,
-                    Message::PlayPlaylistTrack(index),
-                    Message::EnqueuePlaylistTrack(index),
-                    state.local_downloads,
-                ),
-                widgets::soft_rule(),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fixed(TRACK_ROW_HEIGHT)),
-        );
-    }
-    if bottom > 0.0 {
-        rows = rows.push(vertical_space().height(bottom));
+    if rendered < total {
+        rows = rows.push(vertical_space().height((total - rendered) as f32 * TRACK_ROW_HEIGHT));
     }
     // 收藏夹加载新一页时，只在底部显示一条提示；翻页由滚到底部自动触发。
     if state.bilibili && state.bili_busy {
@@ -2619,6 +2673,23 @@ fn playlist_search_bar<'a>(
     .style(theme::primary);
 
     let mut bar = row![input, submit].spacing(8).align_y(Alignment::Center);
+
+    // 「定位播放」把当前曲目滚到列表上方：长歌单里找不到正在播放的歌时用。
+    if app.player.current.is_some() {
+        bar = bar.push(
+            button(
+                row![
+                    widgets::svg_icon(widgets::ICON_LOCATE, 12.0, theme::ACCENT_DARK),
+                    text("定位播放").size(11).color(theme::ACCENT_DARK),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::LocatePlayingTrack)
+            .padding(Padding::from([9, 12]))
+            .style(theme::soft_accent_button(false)),
+        );
+    }
 
     if keyword {
         bar = bar.push(widgets::pill(format!("{matched} 首"), PillKind::Muted));
