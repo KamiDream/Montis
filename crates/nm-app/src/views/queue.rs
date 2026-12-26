@@ -135,30 +135,32 @@ fn header(app: &App) -> Element<'_> {
 
 fn mode_pills(app: &App) -> Element<'_> {
     let mode = app.player.mode;
-    let heart_label = if app.player.heart_fetching {
-        "心动…"
+    let heart_mode = app.player.heart_queue || app.player.heart_fetching;
+    let (random_icon, random_label) = if heart_mode {
+        (
+            widgets::ICON_HEARTBEAT,
+            if app.player.heart_fetching {
+                "心动…"
+            } else {
+                "心动"
+            },
+        )
     } else {
-        "心动"
+        (widgets::ICON_SHUFFLE, "随机")
     };
 
     row![
         mode_pill(
-            widgets::ICON_SHUFFLE,
-            "随机",
-            mode.shuffle,
-            Message::ToggleShuffle,
+            random_icon,
+            random_label,
+            heart_mode || mode.shuffle,
+            Message::CycleShuffleMode,
         ),
         mode_pill(
             widgets::repeat_icon(mode.repeat),
             mode.repeat.label(),
             mode.repeat != RepeatMode::Off,
             Message::CycleRepeat,
-        ),
-        mode_pill(
-            widgets::ICON_HEARTBEAT,
-            heart_label,
-            app.player.heart_queue || app.player.heart_fetching,
-            Message::ToggleHeartbeat,
         ),
     ]
     .spacing(5)

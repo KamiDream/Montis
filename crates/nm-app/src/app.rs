@@ -213,6 +213,14 @@ impl<'de> Deserialize<'de> for PlayMode {
     }
 }
 
+/// 随机按钮的三态循环顺序：随机关闭 → 随机开启 → 心动模式 → 随机关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShuffleStep {
+    Shuffle,
+    Heartbeat,
+    Off,
+}
+
 /// 进入心动模式前的播放现场：退出时恢复原队列、播放历史与随机 / 循环设置。
 #[derive(Debug, Clone)]
 pub(crate) struct HeartbeatSnapshot {
@@ -742,7 +750,8 @@ pub enum Message {
     QueueClear,
     /// 在队列面板里滚到正在播放的那一行。
     LocateQueueTrack,
-    ToggleShuffle,
+    /// 随机按钮：依次切换 随机关闭 / 随机开启 / 心动模式。
+    CycleShuffleMode,
     /// 随机播放当前歌单：确保随机已开启后从第一首开始。
     ShufflePlaylist,
     CycleRepeat,
@@ -2229,15 +2238,7 @@ impl App {
                 Task::none()
             }
             Message::LocateQueueTrack => self.locate_queue_track(),
-            Message::ToggleShuffle => {
-                // 心动模式是独立的播放来源：切到随机 / 循环时退出它，保留当前队列。
-                if self.drop_heartbeat() {
-                    self.show_toast("已退出心动模式");
-                }
-                self.player.mode.shuffle = !self.player.mode.shuffle;
-                self.mark_player_dirty();
-                Task::none()
-            }
+            Message::CycleShuffleMode => self.cycle_shuffle_mode(),
             Message::CycleRepeat => {
                 if self.drop_heartbeat() {
                     self.show_toast("已退出心动模式");
@@ -4597,13 +4598,48 @@ impl App {
         Some(candidates[rand::thread_rng().gen_range(0..candidates.len())].clone())
     }
 
+    /// 随机按钮的三态循环：随机关闭 → 随机开启 → 心动模式 → 随机关闭。
+    fn cycle_shuffle_mode(&mut self) -> Task<Message> {
+        let heart = self.player.heart_queue || self.player.heart_fetching;
+        match next_shuffle_step(self.player.mode.shuffle, heart) {
+            ShuffleStep::Shuffle => {
+                self.player.mode.shuffle = true;
+                self.mark_player_dirty();
+                Task::none()
+            }
+            ShuffleStep::Heartbeat => {
+                // 先关掉随机再请求：无论是否成功，心动之后都轮到「随机关闭」。
+                self.player.mode.shuffle = false;
+                self.mark_player_dirty();
+                match self.start_heartbeat() {
+                    Some(task) => task,
+                    None => Task::none(),
+                }
+            }
+            ShuffleStep::Off => {
+                let task = self.stop_heartbeat();
+                self.player.mode.shuffle = false;
+                self.mark_player_dirty();
+                task
+            }
+        }
+    }
+
     /// 切换心动模式：未开启时开启，已开启时退出并恢复进入前的队列。
     fn toggle_heartbeat(&mut self) -> Task<Message> {
-        if self.player.heart_queue {
+        if self.player.heart_queue || self.player.heart_fetching {
             return self.stop_heartbeat();
         }
-        if self.player.heart_fetching {
-            return Task::none();
+        match self.start_heartbeat() {
+            Some(task) => task,
+            None => Task::none(),
+        }
+    }
+
+    /// 开始心动模式；缺少登录 / 歌单 / 种子时弹出提示并返回 `None`。
+    fn start_heartbeat(&mut self) -> Option<Task<Message>> {
+        if self.player.heart_queue || self.player.heart_fetching {
+            return None;
         }
 
         if self.demo {
@@ -4616,32 +4652,32 @@ impl App {
                 .or_else(|| demo_songs().into_iter().next())
                 .unwrap_or_default();
             self.player.heart_fetching = true;
-            return self.heartbeat_started(seed, playlist_id, Ok(demo_songs()));
+            return Some(self.heartbeat_started(seed, playlist_id, Ok(demo_songs())));
         }
 
         if self.profile.is_none() {
             self.show_toast("心动模式需要网易云账号，请先登录网易云。");
-            return Task::none();
+            return None;
         }
         let Some(playlist_id) = self.liked_playlist_id() else {
             self.show_toast("没有找到云端的「我喜欢的音乐」歌单，请刷新歌单后重试。");
-            return Task::none();
+            return None;
         };
         let Some(seed) = self.heartbeat_seed(playlist_id) else {
             self.show_toast("先播放一首网易云歌曲，再开启心动模式。");
-            return Task::none();
+            return None;
         };
 
         self.player.heart_fetching = true;
         let seed_id = seed.id;
-        Task::perform(
+        Some(Task::perform(
             load_heartbeat_songs(self.client.clone(), seed_id, playlist_id),
             move |result| Message::HeartbeatStarted {
                 seed: seed.clone(),
                 playlist_id,
                 result,
             },
-        )
+        ))
     }
 
     /// 心动模式首批歌曲回来：构建「种子 + 推荐」队列并开始播放。
@@ -4776,12 +4812,17 @@ impl App {
 
     /// 用户主动退出心动模式：恢复进入前的队列、播放历史与随机 / 循环设置。
     fn stop_heartbeat(&mut self) -> Task<Message> {
-        if !self.player.heart_queue {
+        if !self.player.heart_queue && !self.player.heart_fetching {
             return Task::none();
         }
+        let was_heart = self.player.heart_queue;
         let previous = self.take_heartbeat();
         self.player.fm_queue = false;
-        self.show_toast("已退出心动模式");
+        self.show_toast(if was_heart {
+            "已退出心动模式"
+        } else {
+            "已取消开启心动模式"
+        });
 
         let Some(previous) = previous else {
             self.mark_player_dirty();
@@ -5823,6 +5864,17 @@ fn insert_after_current(
         }
     }
     position
+}
+
+/// 随机按钮的三态循环：随机关闭 → 随机开启 → 心动模式 → 随机关闭。
+fn next_shuffle_step(shuffle: bool, heart: bool) -> ShuffleStep {
+    if heart {
+        ShuffleStep::Off
+    } else if shuffle {
+        ShuffleStep::Heartbeat
+    } else {
+        ShuffleStep::Shuffle
+    }
 }
 
 /// 心动模式的种子必须是网易云歌曲：排除哔哩哔哩与本地文件（二者都带最高位）。
@@ -6945,6 +6997,14 @@ mod queue_tests {
         let mut songs = queue(&[1, 2]);
         assert_eq!(append_unique(&mut songs, queue(&[2, 1])), None);
         assert_eq!(ids(&songs), [1, 2]);
+    }
+
+    #[test]
+    fn shuffle_button_cycles_through_shuffle_heartbeat_off() {
+        assert_eq!(next_shuffle_step(false, false), ShuffleStep::Shuffle);
+        assert_eq!(next_shuffle_step(true, false), ShuffleStep::Heartbeat);
+        assert_eq!(next_shuffle_step(true, true), ShuffleStep::Off);
+        assert_eq!(next_shuffle_step(false, true), ShuffleStep::Off);
     }
 
     #[test]

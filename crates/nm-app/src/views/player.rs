@@ -618,13 +618,18 @@ pub fn bar(app: &App) -> Element<'_> {
     .spacing(10)
     .align_y(Alignment::Center);
 
+    let heart_mode = app.player.heart_queue || app.player.heart_fetching;
     let controls = row![
         mode_icon_button(
-            ICON_SHUFFLE,
-            app.player.mode.shuffle,
+            if heart_mode {
+                ICON_HEARTBEAT
+            } else {
+                ICON_SHUFFLE
+            },
+            heart_mode || app.player.mode.shuffle,
             BAR_CONTROL_ICON,
             theme::DIM,
-            Message::ToggleShuffle,
+            Message::CycleShuffleMode,
         ),
         icon_button(
             ICON_PREV,
@@ -653,13 +658,6 @@ pub fn bar(app: &App) -> Element<'_> {
             BAR_CONTROL_ICON,
             theme::DIM,
             Message::CycleRepeat,
-        ),
-        mode_icon_button(
-            ICON_HEARTBEAT,
-            app.player.heart_queue || app.player.heart_fetching,
-            BAR_CONTROL_ICON,
-            theme::DIM,
-            Message::ToggleHeartbeat,
         ),
     ]
     .spacing(8)
@@ -886,13 +884,18 @@ pub fn page(app: &App) -> Element<'_> {
         Message::SeekTo,
     );
 
+    let heart_mode = app.player.heart_queue || app.player.heart_fetching;
     let transport = row![
         mode_icon_button(
-            ICON_SHUFFLE,
-            app.player.mode.shuffle,
+            if heart_mode {
+                ICON_HEARTBEAT
+            } else {
+                ICON_SHUFFLE
+            },
+            heart_mode || app.player.mode.shuffle,
             PAGE_CONTROL_ICON,
             theme::DIM,
-            Message::ToggleShuffle,
+            Message::CycleShuffleMode,
         ),
         icon_button(
             ICON_PREV,
@@ -925,13 +928,6 @@ pub fn page(app: &App) -> Element<'_> {
             PAGE_CONTROL_ICON,
             theme::DIM,
             Message::CycleRepeat,
-        ),
-        mode_icon_button(
-            ICON_HEARTBEAT,
-            app.player.heart_queue || app.player.heart_fetching,
-            PAGE_CONTROL_ICON,
-            theme::DIM,
-            Message::ToggleHeartbeat,
         ),
     ]
     .spacing(14)
