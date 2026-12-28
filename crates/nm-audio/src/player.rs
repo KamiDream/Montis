@@ -4,10 +4,10 @@
 //! 一个专用线程里，主线程只通过命令通道和几个原子量交互。
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::{Decoder, OutputStream, Sink, Source};
 
@@ -19,6 +19,12 @@ pub const RING_SIZE: usize = 8_192;
 const FLUSH_SAMPLES: usize = 512;
 /// 每累计多少帧刷新一次播放位置（≈ 12ms @44.1kHz）。
 const POSITION_FRAMES: u64 = 512;
+/// 新曲目开头的淡入时长（毫秒）。
+const FADE_IN_MS: u32 = 380;
+/// 曲目自然结束时自动淡出的时长（毫秒）。
+const END_FADE_MS: u64 = 750;
+/// 手动停止 / 切歌时旧曲的淡出时长（毫秒）。
+const STOP_FADE_MS: u32 = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
@@ -42,7 +48,12 @@ pub struct Snapshot {
 
 #[derive(Debug)]
 enum Command {
-    Load(Vec<u8>),
+    Load {
+        bytes: Vec<u8>,
+        duration: Duration,
+        /// 非零时把仍在播放的旧曲叠在新曲下面淡出（交叉淡化）。
+        crossfade_ms: u32,
+    },
     Play,
     Pause,
     Toggle,
@@ -72,8 +83,22 @@ impl Engine {
         Self { tx, shared }
     }
 
-    pub fn load(&self, bytes: Vec<u8>) {
-        let _ = self.tx.send(Command::Load(bytes));
+    pub fn load(&self, bytes: Vec<u8>, duration: Duration) {
+        let _ = self.tx.send(Command::Load {
+            bytes,
+            duration,
+            crossfade_ms: 0,
+        });
+    }
+
+    /// 当前曲目还在播放时叠入下一首：旧曲在 `crossfade_ms` 内淡出，
+    /// 新曲同时淡入。
+    pub fn crossfade(&self, bytes: Vec<u8>, duration: Duration, crossfade_ms: u32) {
+        let _ = self.tx.send(Command::Load {
+            bytes,
+            duration,
+            crossfade_ms,
+        });
     }
 
     pub fn play(&self) {
@@ -255,6 +280,57 @@ impl Ring {
     }
 }
 
+/// 单条音源独立的增益状态：目标增益与渐变时长。
+struct FadeState {
+    target: AtomicU32,
+    duration_ms: AtomicU32,
+}
+
+impl FadeState {
+    fn new(target: f32, duration_ms: u32) -> Arc<Self> {
+        Arc::new(Self {
+            target: AtomicU32::new(target.clamp(0.0, 1.0).to_bits()),
+            duration_ms: AtomicU32::new(duration_ms.max(1)),
+        })
+    }
+
+    fn set(&self, target: f32, duration_ms: u32) {
+        self.duration_ms
+            .store(duration_ms.max(1), Ordering::Relaxed);
+        self.target
+            .store(target.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn target(&self) -> f32 {
+        f32::from_bits(self.target.load(Ordering::Relaxed))
+    }
+
+    fn duration_ms(&self) -> u32 {
+        self.duration_ms.load(Ordering::Relaxed).max(1)
+    }
+}
+
+struct ActiveTrack {
+    sink: Sink,
+    fade: Arc<FadeState>,
+    active: Arc<AtomicBool>,
+}
+
+struct OutgoingTrack {
+    sink: Sink,
+    stop_at: Instant,
+}
+
+fn stop_all(active: &mut Option<ActiveTrack>, outgoing: &mut Vec<OutgoingTrack>) {
+    if let Some(track) = active.take() {
+        track.active.store(false, Ordering::Relaxed);
+        track.sink.stop();
+    }
+    for track in outgoing.drain(..) {
+        track.sink.stop();
+    }
+}
+
 fn audio_thread(rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
     let (stream, handle) = match OutputStream::try_default() {
         Ok(ok) => ok,
@@ -269,68 +345,196 @@ fn audio_thread(rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
         }
     };
 
-    let sink = match Sink::try_new(&handle) {
-        Ok(sink) => sink,
-        Err(error) => {
-            shared.fail(format!("无法创建播放通道：{error}"));
-            while let Ok(command) = rx.recv() {
-                if matches!(command, Command::Shutdown) {
+    let mut volume = 0.85f32;
+    let mut active: Option<ActiveTrack> = None;
+    let mut outgoing: Vec<OutgoingTrack> = Vec::new();
+
+    loop {
+        let next_deadline = outgoing.iter().map(|track| track.stop_at).min();
+        let command = match next_deadline {
+            Some(deadline) => {
+                let timeout = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(timeout) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+
+        if let Some(command) = command {
+            match command {
+                Command::Load {
+                    bytes,
+                    duration,
+                    crossfade_ms,
+                } => {
+                    let source = match decode_source(bytes) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            stop_all(&mut active, &mut outgoing);
+                            shared.fail(error);
+                            continue;
+                        }
+                    };
+
+                    // 旧曲：交叉淡化时保留在另一条 Sink 里继续淡出；
+                    // 手动切歌的淡出由前面的 `Stop` 命令安排。
+                    if let Some(old) = active.take() {
+                        if crossfade_ms > 0 && shared.state() == State::Playing {
+                            old.active.store(false, Ordering::Relaxed);
+                            old.fade.set(0.0, crossfade_ms);
+                            outgoing.push(OutgoingTrack {
+                                sink: old.sink,
+                                stop_at: Instant::now()
+                                    + Duration::from_millis(u64::from(crossfade_ms) + 80),
+                            });
+                        } else {
+                            old.sink.stop();
+                        }
+                    }
+
+                    let sink = match Sink::try_new(&handle) {
+                        Ok(sink) => sink,
+                        Err(error) => {
+                            stop_all(&mut active, &mut outgoing);
+                            shared.fail(format!("无法创建播放通道：{error}"));
+                            continue;
+                        }
+                    };
+                    sink.set_volume(volume);
+
+                    let channels = source.channels() as u32;
+                    let sample_rate = source.sample_rate();
+                    let duration = if duration.is_zero() {
+                        source.total_duration().unwrap_or_default()
+                    } else {
+                        duration
+                    };
+
+                    shared.reset_spectrum();
+                    shared.channels.store(channels, Ordering::Relaxed);
+                    shared.sample_rate.store(sample_rate, Ordering::Relaxed);
+                    shared
+                        .duration_ms
+                        .store(duration.as_millis() as u64, Ordering::Relaxed);
+                    *shared.error.lock().unwrap() = None;
+
+                    let fade_in_ms = if crossfade_ms > 0 {
+                        crossfade_ms
+                    } else {
+                        FADE_IN_MS
+                    };
+                    let fade = FadeState::new(1.0, fade_in_ms);
+                    let active_flag = Arc::new(AtomicBool::new(true));
+                    let total_frames = (!duration.is_zero())
+                        .then(|| (duration.as_secs_f64() * f64::from(sample_rate)).round() as u64);
+                    sink.append(Tap::new(
+                        source,
+                        Arc::clone(&shared),
+                        total_frames,
+                        Arc::clone(&fade),
+                        Arc::clone(&active_flag),
+                    ));
+                    sink.play();
+                    active = Some(ActiveTrack {
+                        sink,
+                        fade,
+                        active: active_flag,
+                    });
+                    shared.set_state(State::Playing);
+                }
+                Command::Play => {
+                    if matches!(shared.state(), State::Paused) {
+                        if let Some(track) = &active {
+                            track.sink.play();
+                            shared.set_state(State::Playing);
+                        }
+                    }
+                }
+                Command::Pause => {
+                    if shared.state() == State::Playing {
+                        if let Some(track) = &active {
+                            track.sink.pause();
+                            shared.set_state(State::Paused);
+                        }
+                    }
+                }
+                Command::Toggle => match shared.state() {
+                    State::Playing => {
+                        if let Some(track) = &active {
+                            track.sink.pause();
+                            shared.set_state(State::Paused);
+                        }
+                    }
+                    State::Paused => {
+                        if let Some(track) = &active {
+                            track.sink.play();
+                            shared.set_state(State::Playing);
+                        }
+                    }
+                    _ => {}
+                },
+                Command::Stop => {
+                    if let Some(old) = active.take() {
+                        if shared.state() == State::Playing {
+                            old.active.store(false, Ordering::Relaxed);
+                            old.fade.set(0.0, STOP_FADE_MS);
+                            outgoing.push(OutgoingTrack {
+                                sink: old.sink,
+                                stop_at: Instant::now()
+                                    + Duration::from_millis(u64::from(STOP_FADE_MS) + 60),
+                            });
+                        } else {
+                            old.sink.stop();
+                        }
+                    }
+                    shared.set_state(State::Idle);
+                    shared.reset_spectrum();
+                }
+                Command::Seek(position) => {
+                    if matches!(shared.state(), State::Playing | State::Paused) {
+                        if let Some(track) = &active {
+                            if track.sink.try_seek(position).is_ok() {
+                                shared
+                                    .position_ms
+                                    .store(position.as_millis() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Command::Volume(value) => {
+                    volume = value.clamp(0.0, 1.0);
+                    if let Some(track) = &active {
+                        track.sink.set_volume(volume);
+                    }
+                    for track in &outgoing {
+                        track.sink.set_volume(volume);
+                    }
+                }
+                Command::Shutdown => {
+                    stop_all(&mut active, &mut outgoing);
                     break;
                 }
             }
-            return;
         }
-    };
-    sink.set_volume(0.85);
 
-    while let Ok(command) = rx.recv() {
-        match command {
-            Command::Load(bytes) => load(&sink, &shared, bytes),
-            Command::Play => {
-                if matches!(shared.state(), State::Paused) {
-                    sink.play();
-                    shared.set_state(State::Playing);
-                }
+        let now = Instant::now();
+        outgoing.retain(|track| {
+            if track.stop_at <= now {
+                track.sink.stop();
+                false
+            } else {
+                true
             }
-            Command::Pause => {
-                if shared.state() == State::Playing {
-                    sink.pause();
-                    shared.set_state(State::Paused);
-                }
-            }
-            Command::Toggle => match shared.state() {
-                State::Playing => {
-                    sink.pause();
-                    shared.set_state(State::Paused);
-                }
-                State::Paused => {
-                    sink.play();
-                    shared.set_state(State::Playing);
-                }
-                _ => {}
-            },
-            Command::Stop => {
-                sink.stop();
-                shared.set_state(State::Idle);
-                shared.reset_spectrum();
-            }
-            Command::Seek(position) => {
-                if matches!(shared.state(), State::Playing | State::Paused)
-                    && sink.try_seek(position).is_ok()
-                {
-                    shared
-                        .position_ms
-                        .store(position.as_millis() as u64, Ordering::Relaxed);
-                }
-            }
-            Command::Volume(volume) => sink.set_volume(volume),
-            Command::Shutdown => {
-                sink.stop();
-                break;
-            }
-        }
+        });
     }
 
+    stop_all(&mut active, &mut outgoing);
     drop(stream);
 }
 
@@ -357,34 +561,6 @@ pub(crate) fn decode_source(bytes: Vec<u8>) -> Result<Box<dyn Source<Item = f32>
     }
 }
 
-fn load(sink: &Sink, shared: &Arc<Shared>, bytes: Vec<u8>) {
-    sink.stop();
-    shared.reset_spectrum();
-
-    let source = match decode_source(bytes) {
-        Ok(source) => source,
-        Err(error) => {
-            shared.fail(error);
-            return;
-        }
-    };
-
-    let channels = source.channels() as u32;
-    let sample_rate = source.sample_rate();
-    let duration = source.total_duration().unwrap_or_default();
-
-    shared.channels.store(channels, Ordering::Relaxed);
-    shared.sample_rate.store(sample_rate, Ordering::Relaxed);
-    shared
-        .duration_ms
-        .store(duration.as_millis() as u64, Ordering::Relaxed);
-    *shared.error.lock().unwrap() = None;
-
-    sink.append(Tap::new(source, Arc::clone(shared)));
-    sink.play();
-    shared.set_state(State::Playing);
-}
-
 /// 原样转发采样，同时写进环形缓冲并统计播放位置。
 ///
 /// 位置按"帧"（每声道一个采样）累计；如果直接拿采样数除以采样率，
@@ -401,15 +577,30 @@ struct Tap<I> {
     in_frame: u16,
     pending: Vec<f32>,
     finished: bool,
+    fade: Arc<FadeState>,
+    active: Arc<AtomicBool>,
+    fade_gain: f32,
+    frame_gain: f32,
+    total_frames: Option<u64>,
+    end_fade_frames: u64,
 }
 
 impl<I> Tap<I>
 where
     I: Source<Item = f32>,
 {
-    fn new(inner: I, shared: Arc<Shared>) -> Self {
+    fn new(
+        inner: I,
+        shared: Arc<Shared>,
+        total_frames: Option<u64>,
+        fade: Arc<FadeState>,
+        active: Arc<AtomicBool>,
+    ) -> Self {
         let channels = inner.channels().max(1);
         let sample_rate = inner.sample_rate().max(1);
+        let end_fade_frames = total_frames
+            .map(|total| (END_FADE_MS * u64::from(sample_rate) / 1000).min(total / 2))
+            .unwrap_or(0);
         Self {
             inner,
             shared,
@@ -421,14 +612,24 @@ where
             in_frame: 0,
             pending: Vec::with_capacity(FLUSH_SAMPLES),
             finished: false,
+            fade,
+            active,
+            fade_gain: 0.0,
+            frame_gain: 0.0,
+            total_frames,
+            end_fade_frames,
         }
     }
 
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
     fn flush(&mut self) {
-        if !self.pending.is_empty() {
+        if self.is_active() && !self.pending.is_empty() {
             self.shared.push_samples(&self.pending);
-            self.pending.clear();
         }
+        self.pending.clear();
     }
 
     fn report_position(&mut self) {
@@ -441,6 +642,33 @@ where
             .position_ms
             .store(self.base_ms + elapsed, Ordering::Relaxed);
     }
+
+    /// 按帧计算当前增益：手动 / 交叉淡化的控制增益，
+    /// 再乘以曲目结尾的自动淡出包络。
+    fn advance_gain(&mut self) -> f32 {
+        let target = self.fade.target();
+        let duration_ms = self.fade.duration_ms() as f32;
+        let step = 1000.0 / (duration_ms * self.sample_rate as f32);
+        if self.fade_gain < target {
+            self.fade_gain = (self.fade_gain + step).min(target);
+        } else if self.fade_gain > target {
+            self.fade_gain = (self.fade_gain - step).max(target);
+        }
+
+        let mut gain = self.fade_gain;
+        if let Some(total_frames) = self.total_frames {
+            if self.end_fade_frames > 0 {
+                let elapsed =
+                    self.base_ms.saturating_mul(u64::from(self.sample_rate)) / 1000 + self.frames;
+                let remaining = total_frames.saturating_sub(elapsed);
+                if remaining < self.end_fade_frames {
+                    gain *= remaining as f32 / self.end_fade_frames as f32;
+                }
+            }
+        }
+        self.frame_gain = gain.clamp(0.0, 1.0);
+        self.frame_gain
+    }
 }
 
 impl<I> Iterator for Tap<I>
@@ -452,9 +680,21 @@ where
     fn next(&mut self) -> Option<f32> {
         match self.inner.next() {
             Some(sample) => {
-                self.pending.push(sample);
-                if self.pending.len() >= FLUSH_SAMPLES {
-                    self.flush();
+                let gain = if self.in_frame == 0 {
+                    self.advance_gain()
+                } else {
+                    self.frame_gain
+                };
+                let sample = sample * gain;
+
+                let active = self.is_active();
+                if active {
+                    self.pending.push(sample);
+                    if self.pending.len() >= FLUSH_SAMPLES {
+                        self.flush();
+                    }
+                } else if !self.pending.is_empty() {
+                    self.pending.clear();
                 }
 
                 // 每收齐一个声道就推进一帧。
@@ -462,7 +702,9 @@ where
                 if self.in_frame >= self.channels {
                     self.in_frame = 0;
                     self.frames += 1;
-                    self.report_position();
+                    if active {
+                        self.report_position();
+                    }
                 }
 
                 Some(sample)
@@ -471,14 +713,16 @@ where
                 self.flush();
                 if !self.finished {
                     self.finished = true;
-                    if self.frames > 0 {
-                        self.reported = self.frames;
-                        let elapsed = self.frames * 1000 / u64::from(self.sample_rate);
-                        self.shared
-                            .position_ms
-                            .store(self.base_ms + elapsed, Ordering::Relaxed);
+                    if self.is_active() {
+                        if self.frames > 0 {
+                            self.reported = self.frames;
+                            let elapsed = self.frames * 1000 / u64::from(self.sample_rate);
+                            self.shared
+                                .position_ms
+                                .store(self.base_ms + elapsed, Ordering::Relaxed);
+                        }
+                        self.shared.set_state(State::Finished);
                     }
-                    self.shared.set_state(State::Finished);
                 }
                 None
             }
@@ -603,6 +847,16 @@ mod tests {
         }
     }
 
+    fn test_tap<I: Source<Item = f32>>(inner: I, shared: &Arc<Shared>) -> Tap<I> {
+        Tap::new(
+            inner,
+            Arc::clone(shared),
+            None,
+            FadeState::new(1.0, 1),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
     #[test]
     fn stereo_frames_advance_at_real_time() {
         // 44.1kHz 立体声：1 秒 = 88200 个交错采样 = 44100 帧。
@@ -613,13 +867,81 @@ mod tests {
                 channels,
                 rate: 44_100,
             };
-            let mut tap = Tap::new(source, Arc::clone(&shared));
+            let mut tap = test_tap(source, &shared);
             while tap.next().is_some() {}
 
             let position = shared.position_ms.load(Ordering::Relaxed);
             assert_eq!(position, 1_000, "{channels} 声道时进度异常：{position}ms");
             assert_eq!(shared.state(), State::Finished);
         }
+    }
+
+    #[test]
+    fn fade_in_starts_silent_and_reaches_full_gain() {
+        let shared = Arc::new(Shared::default());
+        let source = TestSource {
+            remaining: 8_820,
+            channels: 1,
+            rate: 44_100,
+        };
+        let fade = FadeState::new(1.0, 50);
+        let active = Arc::new(AtomicBool::new(true));
+        let mut tap = Tap::new(source, Arc::clone(&shared), None, Arc::clone(&fade), active);
+
+        let first = tap.next().unwrap();
+        assert!(first.abs() < 0.01, "first={first}");
+        for _ in 0..4_000 {
+            tap.next().unwrap();
+        }
+        let full = tap.next().unwrap();
+        assert!((full - 0.25).abs() < 0.005, "full={full}");
+
+        fade.set(0.0, 50);
+        for _ in 0..4_000 {
+            tap.next().unwrap();
+        }
+        let muted = tap.next().unwrap();
+        assert!(muted.abs() < 0.01, "muted={muted}");
+    }
+
+    #[test]
+    fn natural_end_fades_out() {
+        let shared = Arc::new(Shared::default());
+        let source = TestSource {
+            remaining: 44_100,
+            channels: 1,
+            rate: 44_100,
+        };
+        let fade = FadeState::new(1.0, 1);
+        let active = Arc::new(AtomicBool::new(true));
+        let mut tap = Tap::new(source, Arc::clone(&shared), Some(44_100), fade, active);
+        let samples: Vec<f32> = std::iter::from_fn(|| tap.next()).collect();
+        assert_eq!(samples.len(), 44_100);
+        assert!((samples[20_000] - 0.25).abs() < 0.005);
+        assert!(samples[44_099].abs() < 0.01, "last={}", samples[44_099]);
+        assert_eq!(shared.state(), State::Finished);
+    }
+
+    #[test]
+    fn inactive_tap_does_not_update_shared_state() {
+        let shared = Arc::new(Shared::default());
+        let source = TestSource {
+            remaining: 100,
+            channels: 1,
+            rate: 44_100,
+        };
+        let active = Arc::new(AtomicBool::new(false));
+        let mut tap = Tap::new(
+            source,
+            Arc::clone(&shared),
+            None,
+            FadeState::new(1.0, 1),
+            active,
+        );
+        while tap.next().is_some() {}
+
+        assert_eq!(shared.state(), State::Idle);
+        assert!(shared.ring.lock().unwrap().snapshot().is_empty());
     }
 
     #[test]
@@ -631,7 +953,7 @@ mod tests {
             channels: 2,
             rate: 44_100,
         };
-        let mut tap = Tap::new(source, Arc::clone(&shared));
+        let mut tap = test_tap(source, &shared);
         tap.try_seek(Duration::from_secs(120)).unwrap();
 
         assert_eq!(shared.duration_ms.load(Ordering::Relaxed), 300_000);

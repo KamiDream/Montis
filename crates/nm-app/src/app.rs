@@ -75,6 +75,8 @@ const SEARCH_PAGE: u32 = 100;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 /// 智能 DJ 单次最多分析多少首后续歌曲（会复用缓存 / 触发下载）。
 const SMART_DJ_ANALYZE_LIMIT: usize = 8;
+/// 交叉淡化时长：曲目结束前提前启动下一首，两边同时渐入渐出。
+const CROSSFADE_MS: u32 = 1_200;
 /// 同时进行的后台曲目分析上限，避免连续切歌时把 CPU 打满。
 const MAX_CONCURRENT_ANALYSES: usize = 2;
 
@@ -539,6 +541,22 @@ pub(crate) struct BilibiliState {
     pub(crate) show_hidden: bool,
 }
 
+/// 预取的下一首目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NextTrackTarget {
+    index: usize,
+    song_id: u64,
+    quality: AudioQuality,
+    /// 抽选时使用的播放模式（随机模式需要锁定抽选结果）。
+    mode: PlayMode,
+}
+
+/// 提前加载好的下一首音频。
+struct PrefetchedTrack {
+    target: NextTrackTarget,
+    result: Result<LoadedTrack, TrackError>,
+}
+
 /// 播放器状态。音频设备与解码在 `nm_audio::Engine` 的专用线程里。
 pub(crate) struct PlayerState {
     pub(crate) engine: Engine,
@@ -593,6 +611,12 @@ pub(crate) struct PlayerState {
     pub(crate) heart_previous: Option<HeartbeatSnapshot>,
     /// 连续自动跳过了多少首（VIP / 无版权）：换歌成功后清零。
     pub(crate) auto_skips: u8,
+    /// 已经加载完成的下一首（交叉淡化 / 心跳式续歌时直接使用）。
+    prefetched: Option<PrefetchedTrack>,
+    /// 正在预取的下一首目标，避免重复发起请求。
+    prefetching: Option<NextTrackTarget>,
+    /// 锁定的下一首选择：随机模式下预取与真正切歌使用同一个结果。
+    next_up: Option<NextTrackTarget>,
 }
 
 impl PlayerState {
@@ -628,6 +652,9 @@ impl PlayerState {
             heart_playlist_id: 0,
             heart_previous: None,
             auto_skips: 0,
+            prefetched: None,
+            prefetching: None,
+            next_up: None,
         }
     }
 
@@ -857,6 +884,11 @@ pub enum Message {
     TrackAnalyzed {
         id: u64,
         result: Option<TrackAnalysis>,
+    },
+    /// 下一首音频预取完成。
+    NextTrackPrefetched {
+        target: NextTrackTarget,
+        result: Result<LoadedTrack, TrackError>,
     },
     /// 智能 DJ：按能量 / BPM 重排当前之后的队列。
     SmartDjSort,
@@ -1705,6 +1737,7 @@ impl App {
                     self.flush_seek();
                     self.refresh_player()
                 };
+                let prefetch_task = self.prefetch_next();
                 // 歌词换句：保留上一行做交叉淡出，避免每句硬切。
                 self.advance_lyrics(dt * speed);
                 // 告诉场景当前画布范围：画布铺满窗口，粒子飞出屏幕才移除。
@@ -1734,7 +1767,7 @@ impl App {
                     }
                 }
 
-                Task::batch([player_task, media_task])
+                Task::batch([player_task, media_task, prefetch_task])
             }
             Message::PointerMoved(position) => {
                 self.pointer = position;
@@ -3097,43 +3130,7 @@ impl App {
                 let mut analysis_task = Task::none();
                 match result {
                     Ok(track) => {
-                        self.player.auto_skips = 0;
-                        self.player.loaded_quality = track.label;
-                        self.player.error = None;
-                        // 没有缓存过分析结果时，复制一份音频字节在后台解码分析。
-                        let analysis_bytes = if !self.demo
-                            && self.analysis.get(id).is_none()
-                            && !self.analyzing.contains(&id)
-                            && self.analyzing.len() < MAX_CONCURRENT_ANALYSES
-                        {
-                            self.analyzing.insert(id);
-                            Some(track.bytes.clone())
-                        } else {
-                            None
-                        };
-                        self.player.engine.load(track.bytes);
-                        if let Some(bytes) = analysis_bytes {
-                            analysis_task = Task::perform(analyze_track(bytes), move |result| {
-                                Message::TrackAnalyzed { id, result }
-                            });
-                        }
-                        // 异步任务里可能刚写进缓存，重新读一次占用。
-                        self.cache_usage = self
-                            .cache
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .usage();
-                        // 恢复场景：音频真正加载完成后再 seek，命令顺序能保证它生效。
-                        if let Some(position) = self.player.pending_resume.take() {
-                            self.player.seek_commit = None;
-                            self.player.engine.seek(position);
-                            self.player.position = position;
-                            self.player.seek_pending = Some((position, Instant::now()));
-                        }
-                        // 换音质前是暂停状态：加载完不要自己播起来。
-                        if std::mem::take(&mut self.player.pause_after_load) {
-                            self.player.engine.pause();
-                        }
+                        analysis_task = self.apply_loaded_track(id, track, None);
                     }
                     // VIP / 购买 / 无版权：不报错，直接跳下一首并弹一个悬浮提示。
                     Err(TrackError::Skipped(reason)) => return self.auto_skip(reason),
@@ -3143,6 +3140,16 @@ impl App {
                     }
                 }
                 analysis_task
+            }
+            Message::NextTrackPrefetched { target, result } => {
+                let expected = self.current_next_up();
+                if self.player.prefetching == Some(target) {
+                    self.player.prefetching = None;
+                }
+                if expected == Some(target) && self.player.current.is_some() {
+                    self.player.prefetched = Some(PrefetchedTrack { target, result });
+                }
+                Task::none()
             }
             Message::TrackAnalyzed { id, result } => {
                 self.analyzing.remove(&id);
@@ -5174,6 +5181,7 @@ impl App {
         self.player.engine.stop();
         self.player.current = None;
         self.current_analysis = None;
+        self.clear_prefetch();
         self.player.loading = false;
         self.player.error = None;
         self.player.position = Duration::ZERO;
@@ -5209,6 +5217,7 @@ impl App {
         let position = self.player.position;
         // 正在加载的曲目按“用户想播”处理，加载完后直接播放。
         let paused = !self.player.is_playing() && !self.player.loading;
+        self.clear_prefetch();
         let task = self.begin_current(position);
         // `begin_current` 会重置标志，所以要在它之后再记下暂停状态。
         self.player.pause_after_load = paused;
@@ -5362,15 +5371,78 @@ impl App {
     }
 
     /// 从队列当前项开始播放；`resume` 会在音频加载完成后跳转到该位置。
-    fn begin_current(&mut self, resume: Duration) -> Task<Message> {
-        let Some(song) = self.player.queue.get(self.player.index).cloned() else {
-            return Task::none();
-        };
+    fn clear_prefetch(&mut self) {
+        self.player.prefetched = None;
+        self.player.prefetching = None;
+        self.player.next_up = None;
+    }
 
+    /// 应用已经加载好的音频字节：交给音频线程并处理分析、恢复进度与暂停。
+    fn apply_loaded_track(
+        &mut self,
+        id: u64,
+        track: LoadedTrack,
+        crossfade_ms: Option<u32>,
+    ) -> Task<Message> {
+        self.player.auto_skips = 0;
+        self.player.loaded_quality = track.label;
+        self.player.error = None;
+        // 没有缓存过分析结果时，复制一份音频字节在后台解码分析。
+        let analysis_bytes = if !self.demo
+            && self.analysis.get(id).is_none()
+            && !self.analyzing.contains(&id)
+            && self.analyzing.len() < MAX_CONCURRENT_ANALYSES
+        {
+            self.analyzing.insert(id);
+            Some(track.bytes.clone())
+        } else {
+            None
+        };
+        let duration = self.player.duration;
+        match crossfade_ms {
+            Some(crossfade_ms) => self
+                .player
+                .engine
+                .crossfade(track.bytes, duration, crossfade_ms),
+            None => self.player.engine.load(track.bytes, duration),
+        }
+        let analysis_task = if let Some(bytes) = analysis_bytes {
+            Task::perform(analyze_track(bytes), move |result| Message::TrackAnalyzed {
+                id,
+                result,
+            })
+        } else {
+            Task::none()
+        };
+        // 异步任务里可能刚写进缓存，重新读一次占用。
+        self.cache_usage = self
+            .cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .usage();
+        // 恢复场景：音频真正加载完成后再 seek，命令顺序能保证它生效。
+        if let Some(position) = self.player.pending_resume.take() {
+            self.player.seek_commit = None;
+            self.player.engine.seek(position);
+            self.player.position = position;
+            self.player.seek_pending = Some((position, Instant::now()));
+        } else {
+            // 新曲目从 0 开始：在音频线程真正切换前，避免残留的旧快照把进度拉回去。
+            self.player.position = Duration::ZERO;
+            self.player.seek_pending = Some((Duration::ZERO, Instant::now()));
+        }
+        // 换音质前是暂停状态：加载完不要自己播起来。
+        if std::mem::take(&mut self.player.pause_after_load) {
+            self.player.engine.pause();
+        }
+        analysis_task
+    }
+
+    /// 切歌后重置播放器 / 歌词 / 频谱状态，返回封面与歌词请求。
+    fn reset_for_track(&mut self, song: &Song, resume: Duration) -> (Task<Message>, Task<Message>) {
         self.player.load_seq = self.player.load_seq.wrapping_add(1);
         self.player.current = Some(song.clone());
         self.current_analysis = self.analysis.get(song.id).cloned();
-        self.player.engine.stop();
         self.player.pause_after_load = false;
         self.player.error = None;
         self.player.position = resume;
@@ -5382,10 +5454,27 @@ impl App {
         self.player.processor.reset(Some(BAND_COUNT));
         self.player.spectrum = vec![0.0; BAND_COUNT];
         self.ring.reset();
+        self.player.next_up = None;
+        self.player.prefetching = None;
         self.mark_player_dirty();
 
         let cover = self.ensure_covers(vec![song.cover(600)]);
-        let lyrics = self.request_lyrics(&song);
+        let lyrics = self.request_lyrics(song);
+        (cover, lyrics)
+    }
+
+    fn begin_current(&mut self, resume: Duration) -> Task<Message> {
+        let Some(song) = self.player.queue.get(self.player.index).cloned() else {
+            return Task::none();
+        };
+        let quality = self.player.quality;
+        let prefetched = self.player.prefetched.take().and_then(|prefetched| {
+            (prefetched.target.song_id == song.id && prefetched.target.quality == quality)
+                .then_some(prefetched.result)
+        });
+
+        self.player.engine.stop();
+        let (cover, lyrics) = self.reset_for_track(&song, resume);
 
         // 演示数据没有真实音源，只展示界面。
         if self.demo {
@@ -5394,9 +5483,14 @@ impl App {
             return Task::batch([cover, lyrics]);
         }
 
-        self.player.loading = true;
         let id = song.id;
-        let quality = self.player.quality;
+        if let Some(Ok(track)) = prefetched {
+            self.player.loading = false;
+            let load_task = self.apply_loaded_track(id, track, None);
+            return Task::batch([cover, lyrics, load_task]);
+        }
+
+        self.player.loading = true;
         let seq = self.player.load_seq;
         let cache = Arc::clone(&self.cache);
         let downloads = Arc::clone(&self.downloads);
@@ -5490,10 +5584,132 @@ impl App {
         })
     }
 
+    /// 计算按当前播放模式应该接上的下一首。
+    fn planned_next_target(&self) -> Option<NextTrackTarget> {
+        let index = next_index(self.player.mode, self.player.queue.len(), self.player.index)?;
+        let song = self.player.queue.get(index)?;
+        Some(NextTrackTarget {
+            index,
+            song_id: song.id,
+            quality: self.player.quality,
+            mode: self.player.mode,
+        })
+    }
+
+    /// 当前锁定的下一首目标；随机模式下预取与真正切歌使用同一次抽签结果。
+    fn current_next_up(&mut self) -> Option<NextTrackTarget> {
+        if let Some(target) = self.player.next_up {
+            let valid = target.mode == self.player.mode
+                && target.quality == self.player.quality
+                && self
+                    .player
+                    .queue
+                    .get(target.index)
+                    .is_some_and(|song| song.id == target.song_id);
+            if valid {
+                return Some(target);
+            }
+            self.player.next_up = None;
+        }
+        let target = self.planned_next_target()?;
+        self.player.next_up = Some(target);
+        Some(target)
+    }
+
+    /// 提前预取下一首，供结尾交叉淡化或切歌时直接使用。
+    fn prefetch_next(&mut self) -> Task<Message> {
+        if self.demo || self.player.current.is_none() || self.player.loading {
+            return Task::none();
+        }
+        if !matches!(
+            self.player.engine.snapshot().state,
+            nm_audio::State::Playing | nm_audio::State::Paused
+        ) {
+            return Task::none();
+        }
+        let Some(target) = self.current_next_up() else {
+            self.player.prefetched = None;
+            self.player.prefetching = None;
+            return Task::none();
+        };
+        if let Some(prefetched) = &self.player.prefetched {
+            if prefetched.target == target {
+                return Task::none();
+            }
+            self.player.prefetched = None;
+        }
+        if self.player.prefetching == Some(target) {
+            return Task::none();
+        }
+        let Some(song) = self.player.queue.get(target.index).cloned() else {
+            self.player.next_up = None;
+            return Task::none();
+        };
+        self.player.prefetching = Some(target);
+        let local = (!song.local_path.is_empty()).then(|| PathBuf::from(&song.local_path));
+        Task::perform(
+            load_track(
+                self.client.clone(),
+                self.bili.clone(),
+                Arc::clone(&self.cache),
+                Arc::clone(&self.downloads),
+                song,
+                target.quality,
+                local,
+            ),
+            move |result| Message::NextTrackPrefetched { target, result },
+        )
+    }
+
+    /// 曲目临近结束时，如果下一首已经预取好，就提前启动下一首做交叉淡化。
+    fn try_crossfade(&mut self) -> Option<Task<Message>> {
+        if self.demo
+            || self.player.loading
+            || self.player.current.is_none()
+            || self.player.duration.is_zero()
+            || self.player.seek_pending.is_some()
+        {
+            return None;
+        }
+        let remaining = self.player.duration.saturating_sub(self.player.position);
+        if remaining > Duration::from_millis(u64::from(CROSSFADE_MS)) {
+            return None;
+        }
+        if !matches!(
+            self.player.engine.snapshot().state,
+            nm_audio::State::Playing
+        ) {
+            return None;
+        }
+        let target = self.current_next_up()?;
+        let prefetched = self.player.prefetched.as_ref()?;
+        if prefetched.target != target || prefetched.result.is_err() {
+            return None;
+        }
+        let prefetched = self.player.prefetched.take()?;
+        let Ok(track) = prefetched.result else {
+            return None;
+        };
+
+        let next = target.index;
+        if next != self.player.index && self.player.mode.shuffle {
+            push_history(&mut self.player.history, self.player.index);
+        }
+        self.player.index = next;
+        let Some(song) = self.player.queue.get(next).cloned() else {
+            return None;
+        };
+        let (cover, lyrics) = self.reset_for_track(&song, Duration::ZERO);
+        self.player.loading = false;
+        let id = song.id;
+        let load_task = self.apply_loaded_track(id, track, Some(CROSSFADE_MS));
+        Some(Task::batch([cover, lyrics, load_task]))
+    }
+
     /// 自动续播：单曲循环优先于随机，唱完就重播当前曲。
     /// 私人 FM 队列走到队尾时自动拉下一批。
     fn next_track(&mut self) -> Task<Message> {
-        match next_index(self.player.mode, self.player.queue.len(), self.player.index) {
+        match self.current_next_up().map(|target| target.index) {
             Some(next) => self.switch_to(next),
             None => self.refill_auto_queue(),
         }
@@ -5503,7 +5719,15 @@ impl App {
     /// 随机开着就走随机。
     fn skip_next(&mut self) -> Task<Message> {
         self.player.auto_skips = 0;
-        match skip_index(self.player.mode, self.player.queue.len(), self.player.index) {
+        let mode = self.player.mode;
+        let len = self.player.queue.len();
+        let planned = if mode.repeat == RepeatMode::One {
+            self.player.next_up = None;
+            None
+        } else {
+            self.current_next_up().map(|target| target.index)
+        };
+        match planned.or_else(|| skip_index(mode, len, self.player.index)) {
             Some(next) => self.switch_to(next),
             None => self.refill_auto_queue(),
         }
@@ -5750,6 +5974,12 @@ impl App {
                 });
         }
 
+        if playing && !self.player.loading {
+            if let Some(task) = self.try_crossfade() {
+                return task;
+            }
+        }
+
         match snapshot.state {
             nm_audio::State::Failed if self.player.current.is_some() => {
                 self.player.loading = false;
@@ -5777,6 +6007,7 @@ impl App {
         self.player.index = 0;
         self.player.current = None;
         self.current_analysis = None;
+        self.clear_prefetch();
         self.player.loading = false;
         self.player.error = None;
         self.player.seek_pending = None;
