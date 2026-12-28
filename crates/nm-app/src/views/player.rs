@@ -142,6 +142,19 @@ impl BarColors {
             label: theme::DIM,
         }
     }
+
+    /// 有封面取色时用封面强调色，其余部分沿用浅色主题。
+    fn with_cover_accent(accent: Option<[f32; 3]>) -> Self {
+        let Some([r, g, b]) = accent else {
+            return Self::light();
+        };
+        let color = Color::from_rgb(r, g, b);
+        Self {
+            fill: color,
+            knob: color,
+            ..Self::light()
+        }
+    }
 }
 
 /// 控制台滑动用的缓入缓出：两端减速，起停不突兀。
@@ -191,6 +204,8 @@ struct SeekBar<'a> {
     inset: f32,
     /// `Some` 时叠加不确定进度光效（正在加载音频），此时不可拖动。
     loading: Option<Loading>,
+    /// 当前曲目的能量曲线：铺在轨道后面的细竖条。
+    energy: Option<&'a [f32]>,
     on_change: Box<dyn Fn(f32) -> Message + 'a>,
 }
 
@@ -269,6 +284,41 @@ impl canvas::Program<Message> for SeekBar<'_> {
         let (clock, mix) = self.loading.map_or((0.0, 0.0), |loading| {
             (loading.clock, loading.mix.clamp(0.0, 1.0))
         });
+
+        // 能量曲线：用细竖条铺在轨道后面，已播放部分更亮。
+        if let Some(curve) = self.energy.filter(|curve| !curve.is_empty()) {
+            let steps = ((rail_width / 3.0).floor() as usize).clamp(12, 96);
+            let bar_width = (rail_width / steps as f32 * 0.62).max(1.0);
+            let max_height = (height - 3.0).max(1.0);
+            let fade = 1.0 - mix * 0.55;
+            for index in 0..steps {
+                let position = (index as f32 + 0.5) / steps as f32;
+                let exact = position * (curve.len().saturating_sub(1)) as f32;
+                let lo = exact.floor() as usize;
+                let hi = (lo + 1).min(curve.len() - 1);
+                let k = exact - lo as f32;
+                let value = (curve[lo] + (curve[hi] - curve[lo]) * k).clamp(0.0, 1.0);
+                if value <= 0.01 {
+                    continue;
+                }
+                let bar_height = (2.0 + max_height * value).min(height);
+                let x = (inset + rail_width * position - bar_width / 2.0).max(inset);
+                let path = Path::rounded_rectangle(
+                    Point::new(x, height - bar_height),
+                    Size::new(bar_width, bar_height),
+                    border::Radius::from(bar_width / 2.0),
+                );
+                let played = position <= self.value.clamp(0.0, 1.0);
+                let alpha = (if played { 0.34 } else { 0.14 }) * fade;
+                frame.fill(
+                    &path,
+                    Color {
+                        a: alpha,
+                        ..self.colors.fill
+                    },
+                );
+            }
+        }
 
         // 轨道底色：加载态缓慢呼吸，淡出时跟着回到常态。
         let breathe = 0.5 + 0.5 * (clock * 2.2).sin();
@@ -529,6 +579,7 @@ fn seek_bar<'a>(
     style: SeekStyle,
     loading: Option<Loading>,
     labels: Option<SeekLabels>,
+    energy: Option<&'a [f32]>,
     on_change: impl Fn(f32) -> Message + 'a,
 ) -> Element<'a> {
     let (labels, label_size, inset) = labels.map_or((None, 0.0, 0.0), |labels| {
@@ -544,6 +595,7 @@ fn seek_bar<'a>(
         label_size,
         inset,
         loading,
+        energy,
         on_change: Box::new(on_change),
     })
     .width(Length::Fill)
@@ -564,6 +616,7 @@ pub(crate) fn setting_slider<'a>(
             knob: 5.0,
             colors: BarColors::light(),
         },
+        None,
         None,
         None,
         on_change,
@@ -609,6 +662,7 @@ pub fn bar(app: &App) -> Element<'_> {
                 },
                 quality_pill(app, false),
                 quality_note(app, false),
+                analysis_note(app, false),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -671,7 +725,7 @@ pub fn bar(app: &App) -> Element<'_> {
                 height: 16.0,
                 thickness: 4.0,
                 knob: 4.0,
-                colors: BarColors::light(),
+                colors: BarColors::with_cover_accent(app.cover_accent()),
             },
             loading_layer(app),
             Some(SeekLabels {
@@ -680,6 +734,9 @@ pub fn bar(app: &App) -> Element<'_> {
                 size: 11.0,
                 inset: 62.0,
             }),
+            app.current_analysis
+                .as_ref()
+                .map(|analysis| analysis.curve.as_slice()),
             Message::SeekTo
         ))
         .width(Length::Fixed(300.0)),
@@ -798,10 +855,11 @@ pub fn page(app: &App) -> Element<'_> {
             .into(),
     };
 
+    let scrim_accent = app.cover_accent();
     let scrim = container(row![])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::scrim);
+        .style(move |_| theme::scrim_tinted(scrim_accent));
 
     // 频谱画布铺满整个窗口：环的大小仍按舞台边长计算，但粒子 / 辉光可以一直画到
     // 屏幕边缘。窗口够高时环心在页面中间；偏矮时舞台贴顶，环心跟着上移。
@@ -825,6 +883,7 @@ pub fn page(app: &App) -> Element<'_> {
     let viz = crate::viz::widget(
         &app.ring,
         &app.visual,
+        app.visual_palette_colors(),
         ring_size,
         [0.0, metrics.center.y - app.viewport.height * 0.5],
     )
@@ -850,6 +909,7 @@ pub fn page(app: &App) -> Element<'_> {
         row![
             quality_pill(app, true),
             quality_note(app, true),
+            analysis_note(app, true),
             widgets::brand_pill(format!(
                 "第 {} / {} 首",
                 app.player.index + 1,
@@ -872,7 +932,7 @@ pub fn page(app: &App) -> Element<'_> {
             height: 22.0,
             thickness: 5.0,
             knob: 6.0,
-            colors: BarColors::light(),
+            colors: BarColors::with_cover_accent(app.cover_accent()),
         },
         loading_layer(app),
         Some(SeekLabels {
@@ -881,6 +941,9 @@ pub fn page(app: &App) -> Element<'_> {
             size: 11.0,
             inset: 62.0,
         }),
+        app.current_analysis
+            .as_ref()
+            .map(|analysis| analysis.curve.as_slice()),
         Message::SeekTo,
     );
 
@@ -1322,6 +1385,11 @@ pub(crate) fn settings_panel(app: &App) -> Element<'_> {
             app.visual.high_fps
         ),
         section("配色"),
+        toggle_row(
+            "专辑封面取色",
+            VisualToggle::CoverTheme,
+            app.visual.cover_theme,
+        ),
         palette_row(app),
         button(text("恢复默认").size(12).color(theme::FG))
             .on_press(Message::ResetVisual)
@@ -1517,6 +1585,24 @@ fn quality_status(app: &App) -> String {
 }
 
 /// 接口把请求档位降级时补一个「实际」提示；没降级就不占位置。
+fn analysis_note<'a>(app: &'a App, dark: bool) -> Element<'a> {
+    let Some(analysis) = &app.current_analysis else {
+        return row![].into();
+    };
+    let mut parts = Vec::new();
+    if analysis.bpm > 0.0 {
+        parts.push(format!("BPM {:.0}", analysis.bpm));
+    }
+    parts.push(format!(
+        "能量 {:.0}%",
+        analysis.energy.clamp(0.0, 1.0) * 100.0
+    ));
+    text(parts.join(" · "))
+        .size(10)
+        .color(if dark { theme::WHITE_70 } else { theme::DIM })
+        .into()
+}
+
 fn quality_note<'a>(app: &'a App, dark: bool) -> Element<'a> {
     let loaded = app.player.loaded_quality.as_str();
     if loaded.is_empty() || loaded == app.player.quality.label() {
@@ -1544,6 +1630,7 @@ fn slider_row<'a>(app: &'a App, label: &'static str, field: VisualField) -> Elem
                 knob: 5.0,
                 colors: BarColors::light(),
             },
+            None,
             None,
             None,
             move |value| Message::VisualValue(field, value),
@@ -1662,7 +1749,7 @@ fn error_banner<'a>(message: &str) -> Element<'a> {
 /// 封面背后的低频光晕：颜色跟随调色板，亮度随鼓点呼吸。
 fn cover_halo<'a>(app: &'a App, cover_size: f32, stage: f32) -> Element<'a> {
     let energy = app.ring.bass().clamp(0.0, 1.0);
-    let [r, g, b] = app.visual.palette.color_at(0.5);
+    let [r, g, b] = app.visual_palette_color_at(0.5);
     let color = Color::from_rgb(r, g, b);
     let size = (cover_size * 2.1).max(120.0);
 

@@ -21,13 +21,16 @@ use nm_api::{
 use nm_audio::{Analyzer, Engine, SpectrumProcessor};
 use nm_core::{cookie_header, parse_cookie_input, AppPaths, BilibiliSession, Session};
 
+use crate::analysis_store::{AnalysisStore, TrackAnalysis};
 use crate::audio_cache::{self, AudioCache, MB};
 use crate::avatar;
 use crate::cover_cache;
+use crate::cover_palette::CoverPalette;
 use crate::download_store::{self, DownloadStore, LocalTrack};
 use crate::library_cache::LibrarySnapshot;
 use crate::liked_store::LikedStore;
 use crate::local_files::{self, FolderScan, LocalFile};
+use crate::media_controls::{MediaCommand, MediaSession, Playback};
 use crate::player_store::{PlayerSnapshot, DEFAULT_VOLUME};
 use crate::ring::RingScene;
 use crate::theme;
@@ -70,6 +73,10 @@ const MAX_AUTO_SKIP: u8 = 5;
 const SEARCH_PAGE: u32 = 100;
 /// 同时进行的下载数：太多会触发接口风控，太少又显得慢。
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+/// 智能 DJ 单次最多分析多少首后续歌曲（会复用缓存 / 触发下载）。
+const SMART_DJ_ANALYZE_LIMIT: usize = 8;
+/// 同时进行的后台曲目分析上限，避免连续切歌时把 CPU 打满。
+const MAX_CONCURRENT_ANALYSES: usize = 2;
 
 /// 需要记「最近滚动时间」的区域：只有该区域滚过，它自己的滚动条才出现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +218,14 @@ impl<'de> Deserialize<'de> for PlayMode {
             },
         })
     }
+}
+
+/// 全局播放快捷键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shortcut {
+    PlayPause,
+    Next,
+    Previous,
 }
 
 /// 随机按钮的三态循环顺序：随机关闭 → 随机开启 → 心动模式 → 随机关闭。
@@ -659,6 +674,8 @@ impl PlayerState {
 pub struct CoverImage {
     pub bytes: Vec<u8>,
     pub circle: Option<Vec<u8>>,
+    /// 大封面（播放页用的 600 尺寸）额外提取的取色配色。
+    pub palette: Option<CoverPalette>,
 }
 
 /// 一首已经拿到字节的曲目：音频数据与音源实际档位标签（命中缓存时来自缓存索引）。
@@ -735,6 +752,9 @@ pub enum Message {
         result: Result<CoverImage, String>,
     },
     PlayPause,
+    /// 全局快捷键按下 / 松开（空格、Ctrl+方向键 / H / L）。
+    ShortcutPressed(Shortcut),
+    ShortcutReleased(Shortcut),
     PlaySearchTrack(usize),
     PlayPlaylistTrack(usize),
     NextTrack,
@@ -833,6 +853,18 @@ pub enum Message {
     },
     /// 心动模式播到队尾后续上的一批推荐。
     HeartbeatMoreLoaded(Result<Vec<Song>, String>),
+    /// 单曲能量分析完成。
+    TrackAnalyzed {
+        id: u64,
+        result: Option<TrackAnalysis>,
+    },
+    /// 智能 DJ：按能量 / BPM 重排当前之后的队列。
+    SmartDjSort,
+    /// 智能 DJ 队列分析完成。
+    SmartDjAnalyzed {
+        ids: Vec<u64>,
+        results: Vec<(u64, TrackAnalysis)>,
+    },
     /// 打开歌手页（点击歌曲作者）。
     OpenArtist(u64),
     ArtistLoaded {
@@ -937,6 +969,18 @@ pub struct App {
     /// 正在进行的歌单跳转目标（与当前偏移一起渲染，避免跳转途中空白）。
     pub(crate) playlist_jump: Option<(f32, Instant)>,
     pub(crate) player: PlayerState,
+    /// 桌面媒体控制（MPRIS）：向系统发布歌曲 / 播放状态，并接收媒体键。
+    media: MediaSession,
+    /// 曲目能量分析缓存（BPM / 能量曲线）。
+    pub(crate) analysis: AnalysisStore,
+    /// 当前曲目的分析结果；切歌时先从缓存取出。
+    pub(crate) current_analysis: Option<TrackAnalysis>,
+    /// 正在后台分析的歌曲 id，避免重复解码。
+    analyzing: HashSet<u64>,
+    /// 智能 DJ 正在后台分析队列。
+    pub(crate) smart_dj_busy: bool,
+    /// 当前按住的快捷键：过滤按住不放产生的重复按键。
+    keys_down: HashSet<Shortcut>,
     /// 当前歌曲歌词（随切歌刷新）。
     pub(crate) lyrics: LyricsState,
     /// 环形频谱的动画状态（旋转、拖尾、粒子）。
@@ -1036,6 +1080,8 @@ pub struct App {
     cover_refreshed: HashSet<String>,
     /// 刷新已经成功应用过的 URL：防止慢一帧的缓存结果反向覆盖新图。
     cover_fresh: HashSet<String>,
+    /// 大封面 URL → 从封面提取出的可视化配色。
+    cover_palettes: HashMap<String, CoverPalette>,
     pub(crate) window: Option<window::Id>,
     /// 当前窗口尺寸，用于决定歌单网格的列数。
     pub(crate) viewport: Size,
@@ -1253,6 +1299,12 @@ impl App {
         #[cfg(not(debug_assertions))]
         let show_settings_page = false;
 
+        let analysis = AnalysisStore::load(&paths.analysis_file());
+        let current_analysis = player
+            .current
+            .as_ref()
+            .and_then(|song| analysis.get(song.id).cloned());
+
         let app = Self {
             paths,
             client,
@@ -1282,6 +1334,12 @@ impl App {
             playlist_scroll: 0.0,
             playlist_jump: None,
             player,
+            media: MediaSession::new(),
+            analysis,
+            current_analysis,
+            analyzing: HashSet::new(),
+            smart_dj_busy: false,
+            keys_down: HashSet::new(),
             lyrics: LyricsState::default(),
             ring: RingScene::new(),
             visual,
@@ -1333,6 +1391,7 @@ impl App {
             cover_disk: HashSet::new(),
             cover_refreshed: HashSet::new(),
             cover_fresh: HashSet::new(),
+            cover_palettes: HashMap::new(),
             window: None,
             viewport: window_size(),
             phase: 0.0,
@@ -1508,6 +1567,7 @@ impl App {
         if let Some(song) = app.player.current.clone() {
             let url = song.cover(600);
             app.prime_cached_covers(vec![url.clone()]);
+            app.prime_cover_palette(&url);
             tasks.push(app.ensure_covers(vec![url]));
             if !app.demo {
                 tasks.push(app.request_lyrics(&song));
@@ -1545,6 +1605,7 @@ impl App {
         Subscription::batch([
             iced::time::every(Duration::from_millis(interval)).map(|_| Message::Tick),
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
+            iced::event::listen_with(shortcut_event),
             // 只有播放页需要知道指针活动：用它判断控制台什么时候该收起 / 叫回来。
             if self.screen == Screen::NowPlaying {
                 iced::event::listen_with(dock_pointer_event)
@@ -1575,14 +1636,7 @@ impl App {
                 Some(id) => window::minimize(id, true),
                 None => Task::none(),
             },
-            Message::Close => {
-                self.persist_player();
-                self.flush_ui_settings();
-                match self.window {
-                    Some(id) => window::close(id),
-                    None => iced::exit(),
-                }
-            }
+            Message::Close => self.close_app(),
             Message::Tick => {
                 let now = Instant::now();
                 let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.1);
@@ -1646,6 +1700,7 @@ impl App {
                         self.playlist_jump = None;
                     }
                 }
+                let media_task = self.handle_media_commands();
                 let player_task = {
                     self.flush_seek();
                     self.refresh_player()
@@ -1662,6 +1717,7 @@ impl App {
                 });
                 // 环形频谱的旋转、拖尾与粒子都按真实帧间隔推进。
                 self.ring.update(dt, &self.player.spectrum, &self.visual);
+                self.sync_media_controls(self.player.engine.snapshot().state);
                 self.maybe_persist_player();
                 // 透明度滑杆拖动能触发大量变更：停手 0.25 秒后再落盘。
                 if let Some(at) = self.ui_save_at {
@@ -1678,7 +1734,7 @@ impl App {
                     }
                 }
 
-                player_task
+                Task::batch([player_task, media_task])
             }
             Message::PointerMoved(position) => {
                 self.pointer = position;
@@ -2039,6 +2095,9 @@ impl App {
                     if !cached {
                         self.cover_fresh.insert(url.clone());
                     }
+                    if let Some(palette) = cover.palette {
+                        self.cover_palettes.insert(url.clone(), palette);
+                    }
                     if let Some(circle) = cover.circle {
                         self.circle_covers
                             .insert(url.clone(), image::Handle::from_bytes(circle));
@@ -2048,21 +2107,32 @@ impl App {
                 }
                 Task::none()
             }
-            Message::PlayPause => {
-                let state = self.player.engine.snapshot().state;
-                match state {
-                    nm_audio::State::Playing | nm_audio::State::Paused => {
-                        self.player.engine.toggle();
-                        self.mark_player_dirty();
-                        Task::none()
+            Message::PlayPause => self.play_pause(),
+            Message::ShortcutPressed(shortcut) => {
+                if !self.keys_down.insert(shortcut) {
+                    return Task::none();
+                }
+                match shortcut {
+                    Shortcut::PlayPause => self.play_pause(),
+                    Shortcut::Next => {
+                        if self.player.current.is_some() {
+                            self.skip_next()
+                        } else {
+                            Task::none()
+                        }
                     }
-                    // 恢复后第一次播放：从上次退出的进度继续。
-                    _ => {
-                        self.player.auto_skips = 0;
-                        let resume = self.player.pending_resume.take().unwrap_or(Duration::ZERO);
-                        self.begin_current(resume)
+                    Shortcut::Previous => {
+                        if self.player.current.is_some() {
+                            self.previous_track()
+                        } else {
+                            Task::none()
+                        }
                     }
                 }
+            }
+            Message::ShortcutReleased(shortcut) => {
+                self.keys_down.remove(&shortcut);
+                Task::none()
             }
             Message::PlaySearchTrack(index) => {
                 let songs = self.search.results.clone();
@@ -2958,12 +3028,15 @@ impl App {
                     VisualToggle::Particles => self.visual.particles = !self.visual.particles,
                     VisualToggle::Burst => self.visual.burst = !self.visual.burst,
                     VisualToggle::HighFps => self.visual.high_fps = !self.visual.high_fps,
+                    VisualToggle::CoverTheme => self.visual.cover_theme = !self.visual.cover_theme,
                 }
                 self.persist_visual();
                 Task::none()
             }
             Message::VisualPalette(palette) => {
                 self.visual.palette = palette;
+                // 手动选内置配色时退出封面取色，选完立刻能看到效果。
+                self.visual.cover_theme = false;
                 self.persist_visual();
                 Task::none()
             }
@@ -3021,12 +3094,29 @@ impl App {
                     return Task::none();
                 }
                 self.player.loading = false;
+                let mut analysis_task = Task::none();
                 match result {
                     Ok(track) => {
                         self.player.auto_skips = 0;
                         self.player.loaded_quality = track.label;
                         self.player.error = None;
+                        // 没有缓存过分析结果时，复制一份音频字节在后台解码分析。
+                        let analysis_bytes = if !self.demo
+                            && self.analysis.get(id).is_none()
+                            && !self.analyzing.contains(&id)
+                            && self.analyzing.len() < MAX_CONCURRENT_ANALYSES
+                        {
+                            self.analyzing.insert(id);
+                            Some(track.bytes.clone())
+                        } else {
+                            None
+                        };
                         self.player.engine.load(track.bytes);
+                        if let Some(bytes) = analysis_bytes {
+                            analysis_task = Task::perform(analyze_track(bytes), move |result| {
+                                Message::TrackAnalyzed { id, result }
+                            });
+                        }
                         // 异步任务里可能刚写进缓存，重新读一次占用。
                         self.cache_usage = self
                             .cache
@@ -3052,7 +3142,51 @@ impl App {
                         self.player.error = Some(error);
                     }
                 }
+                analysis_task
+            }
+            Message::TrackAnalyzed { id, result } => {
+                self.analyzing.remove(&id);
+                if let Some(analysis) = result {
+                    let is_current = self
+                        .player
+                        .current
+                        .as_ref()
+                        .is_some_and(|song| song.id == id);
+                    self.analysis.insert(id, analysis.clone());
+                    if is_current {
+                        self.current_analysis = Some(analysis);
+                    }
+                    if let Err(error) = self.analysis.save(&self.paths.analysis_file()) {
+                        self.storage_error = Some(error);
+                    }
+                }
                 Task::none()
+            }
+            Message::SmartDjSort => self.smart_dj_sort(),
+            Message::SmartDjAnalyzed { ids, results } => {
+                self.smart_dj_busy = false;
+                for id in ids {
+                    self.analyzing.remove(&id);
+                }
+                if !results.is_empty() {
+                    let current_id = self.player.current.as_ref().map(|song| song.id);
+                    for (id, analysis) in results {
+                        if Some(id) == current_id {
+                            self.current_analysis = Some(analysis.clone());
+                        }
+                        self.analysis.insert(id, analysis);
+                    }
+                    if let Err(error) = self.analysis.save(&self.paths.analysis_file()) {
+                        self.storage_error = Some(error);
+                    }
+                    // 分析队列时可能顺手下载了新音频，刷新缓存占用。
+                    self.cache_usage = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .usage();
+                }
+                self.apply_smart_dj_order()
             }
             Message::ScreenshotReady(screenshot) => {
                 if let Some(path) = self.screenshot_path.take() {
@@ -3244,6 +3378,7 @@ impl App {
         self.cover_disk.clear();
         self.cover_refreshed.clear();
         self.cover_fresh.clear();
+        self.cover_palettes.clear();
     }
 
     fn submit_search(&mut self) -> Task<Message> {
@@ -4301,6 +4436,53 @@ impl App {
         }
     }
 
+    /// 当前歌曲的封面取色；封面还没加载或近乎灰白时为 `None`。
+    pub(crate) fn current_cover_palette(&self) -> Option<CoverPalette> {
+        let url = self.player.current.as_ref()?.cover(600);
+        self.cover_palettes.get(&url).copied()
+    }
+
+    /// 可视化实际使用的三段色标：开启「封面取色」且拿到配色时用封面配色。
+    pub(crate) fn visual_palette_colors(&self) -> [[f32; 3]; 3] {
+        if self.visual.cover_theme {
+            if let Some(palette) = self.current_cover_palette() {
+                return palette.colors;
+            }
+        }
+        self.visual.palette.colors()
+    }
+
+    /// 在可视化色标上取色。
+    pub(crate) fn visual_palette_color_at(&self, t: f32) -> [f32; 3] {
+        if self.visual.cover_theme {
+            if let Some(palette) = self.current_cover_palette() {
+                return palette.color_at(t);
+            }
+        }
+        self.visual.palette.color_at(t)
+    }
+
+    /// 封面取色得到的界面强调色；未开启封面取色或没有配色时为 `None`。
+    pub(crate) fn cover_accent(&self) -> Option<[f32; 3]> {
+        if !self.visual.cover_theme {
+            return None;
+        }
+        self.current_cover_palette().map(|palette| palette.accent())
+    }
+
+    /// 从磁盘封面缓存提前提取当前曲目的配色，启动第一帧就能用上。
+    fn prime_cover_palette(&mut self, url: &str) {
+        if url.is_empty() || self.cover_palettes.contains_key(url) {
+            return;
+        }
+        let Some(bytes) = cover_cache::read(&self.paths.cover_cache_dir(), url) else {
+            return;
+        };
+        if let Some(palette) = CoverPalette::from_image(&bytes) {
+            self.cover_palettes.insert(url.to_string(), palette);
+        }
+    }
+
     /// 头像同样先从磁盘读出：侧边栏与歌单页不会先闪一个字母。
     fn prime_cached_avatar(&mut self) {
         if self.avatar.is_some() {
@@ -4529,6 +4711,88 @@ impl App {
             );
         }
         self.ensure_covers(covers)
+    }
+
+    /// 智能 DJ：分析后续歌曲的能量 / BPM，并按邻近度重排后续队列。
+    fn smart_dj_sort(&mut self) -> Task<Message> {
+        if self.smart_dj_busy {
+            return Task::none();
+        }
+        if self.demo {
+            self.show_toast("演示模式没有可分析的真实音频。");
+            return Task::none();
+        }
+        if self.player.index + 1 >= self.player.queue.len() {
+            self.show_toast("后面没有可以重排的歌曲。");
+            return Task::none();
+        }
+
+        let mut pending: Vec<Song> = Vec::new();
+        for song in &self.player.queue[self.player.index + 1..] {
+            if self.analysis.get(song.id).is_some() || self.analyzing.contains(&song.id) {
+                continue;
+            }
+            pending.push(song.clone());
+            if pending.len() >= SMART_DJ_ANALYZE_LIMIT {
+                break;
+            }
+        }
+        if pending.is_empty() {
+            return self.apply_smart_dj_order();
+        }
+
+        for song in &pending {
+            self.analyzing.insert(song.id);
+        }
+        self.smart_dj_busy = true;
+        let ids: Vec<u64> = pending.iter().map(|song| song.id).collect();
+        let result_ids = ids.clone();
+        let count = pending.len();
+        self.show_toast(format!("正在分析队列能量（{count} 首）…"));
+        Task::perform(
+            analyze_songs_for_dj(
+                self.client.clone(),
+                self.bili.clone(),
+                Arc::clone(&self.cache),
+                Arc::clone(&self.downloads),
+                pending,
+                self.player.quality,
+            ),
+            move |results| Message::SmartDjAnalyzed {
+                ids: result_ids.clone(),
+                results,
+            },
+        )
+    }
+
+    /// 按已有分析结果重排当前之后的队列；没有分析结果的歌保持原顺序排在最后。
+    fn apply_smart_dj_order(&mut self) -> Task<Message> {
+        let total = self.player.queue.len();
+        let current = self.player.index;
+        if current + 1 >= total {
+            self.show_toast("后面没有可以重排的歌曲。");
+            return Task::none();
+        }
+        let Some(order) = smart_queue_order(&self.player.queue, current, &self.analysis) else {
+            self.show_toast("后面还没有足够的能量数据，先多听几首或再试一次。");
+            return Task::none();
+        };
+        let upcoming = &self.player.queue[current + 1..];
+        let Some(reordered) = order
+            .iter()
+            .map(|&index| upcoming.get(index).cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Task::none();
+        };
+        let tail = current + 1;
+        self.player.queue.truncate(tail);
+        self.player.queue.extend(reordered);
+        self.player.mode.shuffle = false;
+        self.player.history.clear();
+        self.mark_player_dirty();
+        self.show_toast(format!("已按能量曲线重排后续 {} 首歌曲", total - tail));
+        Task::none()
     }
 
     /// 用一组歌曲作为播放队列，从 `index` 开始。
@@ -4909,6 +5173,7 @@ impl App {
     fn stop_and_clear(&mut self) {
         self.player.engine.stop();
         self.player.current = None;
+        self.current_analysis = None;
         self.player.loading = false;
         self.player.error = None;
         self.player.position = Duration::ZERO;
@@ -4956,6 +5221,146 @@ impl App {
         self.begin_current(Duration::ZERO)
     }
 
+    /// 播放 / 暂停切换（界面按钮与桌面媒体键共用）。
+    fn play_pause(&mut self) -> Task<Message> {
+        let state = self.player.engine.snapshot().state;
+        match state {
+            nm_audio::State::Playing | nm_audio::State::Paused => {
+                self.player.engine.toggle();
+                self.mark_player_dirty();
+                Task::none()
+            }
+            // 恢复后第一次播放：从上次退出的进度继续。
+            _ => {
+                if self.player.current.is_none() {
+                    return Task::none();
+                }
+                self.player.auto_skips = 0;
+                let resume = self.player.pending_resume.take().unwrap_or(Duration::ZERO);
+                self.begin_current(resume)
+            }
+        }
+    }
+
+    fn media_play(&mut self) -> Task<Message> {
+        match self.player.engine.snapshot().state {
+            nm_audio::State::Playing => Task::none(),
+            nm_audio::State::Paused => {
+                self.player.engine.play();
+                self.mark_player_dirty();
+                Task::none()
+            }
+            _ => {
+                if self.player.current.is_none() {
+                    return Task::none();
+                }
+                self.player.auto_skips = 0;
+                let resume = self.player.pending_resume.take().unwrap_or(Duration::ZERO);
+                self.begin_current(resume)
+            }
+        }
+    }
+
+    fn media_pause(&mut self) {
+        if matches!(
+            self.player.engine.snapshot().state,
+            nm_audio::State::Playing
+        ) {
+            self.player.engine.pause();
+            self.mark_player_dirty();
+        }
+    }
+
+    fn media_seek(&mut self, target: Duration) {
+        if self.player.current.is_none() || self.player.duration.is_zero() {
+            return;
+        }
+        let target = target.min(self.player.duration);
+        let now = Instant::now();
+        self.player.position = target;
+        self.player.seek_pending = Some((target, now));
+        self.player.seek_commit = None;
+        if self.player.loading {
+            self.player.pending_resume = Some(target);
+        } else {
+            self.player.engine.seek(target);
+        }
+        self.mark_player_dirty();
+    }
+
+    fn media_seek_by(&mut self, forward: bool, delta: Duration) {
+        let current = self.player.position;
+        let target = if forward {
+            current.saturating_add(delta)
+        } else {
+            current.saturating_sub(delta)
+        };
+        self.media_seek(target);
+    }
+
+    fn media_set_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.player.volume = volume;
+        self.player.muted_volume = None;
+        self.player.engine.set_volume(volume);
+        self.mark_player_dirty();
+    }
+
+    fn close_app(&mut self) -> Task<Message> {
+        self.persist_player();
+        self.flush_ui_settings();
+        match self.window {
+            Some(id) => window::close(id),
+            None => iced::exit(),
+        }
+    }
+
+    /// 处理桌面环境（MPRIS / 媒体键）发来的命令。
+    fn handle_media_commands(&mut self) -> Task<Message> {
+        let commands = self.media.drain_commands();
+        let mut tasks = Vec::new();
+        for command in commands {
+            match command {
+                MediaCommand::Play => tasks.push(self.media_play()),
+                MediaCommand::Pause => self.media_pause(),
+                MediaCommand::Toggle => tasks.push(self.play_pause()),
+                MediaCommand::Next => tasks.push(self.skip_next()),
+                MediaCommand::Previous => tasks.push(self.previous_track()),
+                MediaCommand::Stop => self.stop_and_clear(),
+                MediaCommand::SeekBy { forward, duration } => {
+                    self.media_seek_by(forward, duration);
+                }
+                MediaCommand::SetPosition(position) => self.media_seek(position),
+                MediaCommand::SetVolume(volume) => self.media_set_volume(volume),
+                MediaCommand::Raise => {
+                    if self.player.current.is_some() {
+                        self.go(Screen::NowPlaying);
+                    }
+                }
+                MediaCommand::Quit => tasks.push(self.close_app()),
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// 把当前歌曲、播放状态与音量同步给桌面环境。
+    fn sync_media_controls(&mut self, state: nm_audio::State) {
+        self.media.sync_metadata(self.player.current.as_ref());
+        let playback = match state {
+            nm_audio::State::Playing => Playback::Playing,
+            nm_audio::State::Paused => Playback::Paused,
+            _ if self.player.current.is_some() => Playback::Paused,
+            _ => Playback::Stopped,
+        };
+        let position = if self.player.duration.is_zero() {
+            self.player.position
+        } else {
+            self.player.position.min(self.player.duration)
+        };
+        self.media.sync_playback(playback, position);
+        self.media.sync_volume(self.player.volume);
+    }
+
     /// 从队列当前项开始播放；`resume` 会在音频加载完成后跳转到该位置。
     fn begin_current(&mut self, resume: Duration) -> Task<Message> {
         let Some(song) = self.player.queue.get(self.player.index).cloned() else {
@@ -4964,6 +5369,7 @@ impl App {
 
         self.player.load_seq = self.player.load_seq.wrapping_add(1);
         self.player.current = Some(song.clone());
+        self.current_analysis = self.analysis.get(song.id).cloned();
         self.player.engine.stop();
         self.player.pause_after_load = false;
         self.player.error = None;
@@ -5039,6 +5445,15 @@ impl App {
             };
             self.lyrics.index = Some(target);
             self.lyrics.mix = if self.ui.lyric_fade { 0.0 } else { 1.0 };
+            // 换句时给频谱一个脉冲：长句 / 感叹句的粒子与辉光更明显。
+            let impulse = self
+                .lyrics
+                .lyrics
+                .lines
+                .get(target)
+                .map(|line| lyric_impulse(&line.text, line.translation.as_deref()))
+                .unwrap_or(0.0);
+            self.ring.lyric_excite(impulse, &self.visual);
         }
 
         if self.ui.lyric_fade && self.lyrics.mix < 1.0 {
@@ -5361,6 +5776,7 @@ impl App {
         self.player.queue.clear();
         self.player.index = 0;
         self.player.current = None;
+        self.current_analysis = None;
         self.player.loading = false;
         self.player.error = None;
         self.player.seek_pending = None;
@@ -5699,6 +6115,67 @@ fn expand_path(input: &str) -> PathBuf {
 }
 
 /// 播放页的指针移动：悬停区判定由 Tick 完成。
+/// 全局播放快捷键：空格播放/暂停，`Ctrl+→` / `Ctrl+L` 下一首，
+/// `Ctrl+←` / `Ctrl+H` 上一首。
+///
+/// 按下事件只响应没有被输入框 / 控件捕获的按键（`Ignored`），
+/// 松开事件不管状态都照常清理状态，避免焦点切换后按键状态残留。
+fn shortcut_event(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(keyboard_event) = event else {
+        return None;
+    };
+    use iced::keyboard::Event as KeyEvent;
+    match keyboard_event {
+        KeyEvent::KeyPressed { key, modifiers, .. } if status == iced::event::Status::Ignored => {
+            shortcut_for_key(key.as_ref(), modifiers).map(Message::ShortcutPressed)
+        }
+        KeyEvent::KeyReleased { key, .. } => {
+            release_shortcut_for_key(key.as_ref()).map(Message::ShortcutReleased)
+        }
+        _ => None,
+    }
+}
+
+fn shortcut_for_key(
+    key: iced::keyboard::Key<&str>,
+    modifiers: iced::keyboard::Modifiers,
+) -> Option<Shortcut> {
+    use iced::keyboard::key::Named;
+    use iced::keyboard::Key;
+    if modifiers.control() {
+        return match key {
+            Key::Named(Named::ArrowRight) => Some(Shortcut::Next),
+            Key::Named(Named::ArrowLeft) => Some(Shortcut::Previous),
+            Key::Character("l" | "L") => Some(Shortcut::Next),
+            Key::Character("h" | "H") => Some(Shortcut::Previous),
+            _ => None,
+        };
+    }
+    if modifiers.alt() || modifiers.logo() || modifiers.shift() {
+        return None;
+    }
+    match key {
+        Key::Named(Named::Space) => Some(Shortcut::PlayPause),
+        Key::Character(" ") => Some(Shortcut::PlayPause),
+        _ => None,
+    }
+}
+
+fn release_shortcut_for_key(key: iced::keyboard::Key<&str>) -> Option<Shortcut> {
+    use iced::keyboard::key::Named;
+    use iced::keyboard::Key;
+    match key {
+        Key::Named(Named::Space) | Key::Character(" ") => Some(Shortcut::PlayPause),
+        Key::Named(Named::ArrowRight) | Key::Character("l" | "L") => Some(Shortcut::Next),
+        Key::Named(Named::ArrowLeft) | Key::Character("h" | "H") => Some(Shortcut::Previous),
+        _ => None,
+    }
+}
+
 fn dock_pointer_event(
     event: iced::Event,
     _status: iced::event::Status,
@@ -5866,6 +6343,34 @@ fn insert_after_current(
     position
 }
 
+/// 根据当前歌词行的长度与语气估计换句脉冲（0~1）。
+fn lyric_impulse(text: &str, translation: Option<&str>) -> f32 {
+    let visible = text.chars().filter(|ch| !ch.is_whitespace()).count() as f32;
+    if visible <= 0.0 {
+        return 0.0;
+    }
+
+    // 中文字符承载的信息更多，按 1.5 倍权重计。
+    let weight: f32 = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| if ch.is_ascii() { 1.0 } else { 1.5 })
+        .sum();
+    let punctuation = text
+        .chars()
+        .filter(|ch| matches!(ch, '!' | '！' | '?' | '？'))
+        .count() as f32;
+    let translation_extra = translation
+        .map(|line| {
+            let chars = line.chars().filter(|ch| !ch.is_whitespace()).count() as f32;
+            (chars / 60.0).min(0.2)
+        })
+        .unwrap_or(0.0);
+
+    let base = (weight / 18.0).clamp(0.0, 1.0);
+    (0.18 + base * 0.62 + (punctuation * 0.18).min(0.4) + translation_extra).clamp(0.15, 1.0)
+}
+
 /// 随机按钮的三态循环：随机关闭 → 随机开启 → 心动模式 → 随机关闭。
 fn next_shuffle_step(shuffle: bool, heart: bool) -> ShuffleStep {
     if heart {
@@ -5895,6 +6400,64 @@ fn find_liked_playlist_id(playlists: &[PlaylistSummary]) -> Option<u64> {
         .iter()
         .find(|item| item.id != 0 && item.is_liked())
         .map(|item| item.id)
+}
+
+/// 两首曲目之间的切换代价：BPM 接近、能量连续时更小。
+fn transition_cost(from: &TrackAnalysis, to: &TrackAnalysis) -> f32 {
+    let bpm = if from.bpm > 0.0 && to.bpm > 0.0 {
+        (from.bpm - to.bpm).abs() / 35.0
+    } else {
+        0.0
+    };
+    let energy = (from.energy - to.energy).abs() * 2.2;
+    bpm + energy
+}
+
+/// 智能 DJ 的排序：从当前歌曲出发贪心选择最接近的下一首，
+/// 没有分析结果的歌曲保持原顺序接在最后。返回后续队列的下标顺序。
+fn smart_queue_order(
+    queue: &[Song],
+    current: usize,
+    analysis: &AnalysisStore,
+) -> Option<Vec<usize>> {
+    if current + 1 >= queue.len() {
+        return None;
+    }
+    let mut analyzed = Vec::new();
+    let mut unknown = Vec::new();
+    for index in current + 1..queue.len() {
+        match analysis.get(queue[index].id) {
+            Some(item) if item.has_data() => analyzed.push((index, item.clone())),
+            _ => unknown.push(index),
+        }
+    }
+    if analyzed.is_empty() {
+        return None;
+    }
+
+    let mut order = Vec::with_capacity(analyzed.len() + unknown.len());
+    let mut last = analysis.get(queue[current].id).cloned();
+    let mut remaining = analyzed;
+    while !remaining.is_empty() {
+        let position = match &last {
+            Some(previous) => remaining
+                .iter()
+                .enumerate()
+                .min_by(|(_, (_, left)), (_, (_, right))| {
+                    transition_cost(previous, left)
+                        .partial_cmp(&transition_cost(previous, right))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(position, _)| position)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let (index, item) = remaining.remove(position);
+        order.push(index);
+        last = Some(item);
+    }
+    order.extend(unknown);
+    Some(order)
 }
 
 /// 把一批新歌曲接到列表尾部，跳过已经存在的歌（FM 续歌 / 歌手页翻页共用）。
@@ -6158,6 +6721,48 @@ async fn load_heartbeat_songs(
         .map_err(|error| error.to_string())
 }
 
+/// 在阻塞线程里解码分析一首歌，避免拖慢界面。
+async fn analyze_track(bytes: Vec<u8>) -> Option<TrackAnalysis> {
+    tokio::task::spawn_blocking(move || nm_audio::analyze_bytes(bytes))
+        .await
+        .ok()
+        .flatten()
+        .map(TrackAnalysis::from)
+}
+
+/// 智能 DJ：依次加载并分析队列歌曲（命中缓存或本地文件时不会重复下载）。
+async fn analyze_songs_for_dj(
+    client: NeteaseClient,
+    bilibili: BilibiliClient,
+    cache: Arc<Mutex<AudioCache>>,
+    downloads: Arc<Mutex<DownloadStore>>,
+    songs: Vec<Song>,
+    quality: AudioQuality,
+) -> Vec<(u64, TrackAnalysis)> {
+    let mut results = Vec::new();
+    for song in songs {
+        let id = song.id;
+        let local = (!song.local_path.is_empty()).then(|| PathBuf::from(&song.local_path));
+        let Ok(track) = load_track(
+            client.clone(),
+            bilibili.clone(),
+            Arc::clone(&cache),
+            Arc::clone(&downloads),
+            song,
+            quality,
+            local,
+        )
+        .await
+        else {
+            continue;
+        };
+        if let Some(analysis) = analyze_track(track.bytes).await {
+            results.push((id, analysis));
+        }
+    }
+    results
+}
+
 async fn load_playlists(
     client: NeteaseClient,
     user_id: u64,
@@ -6397,17 +7002,22 @@ async fn load_cover(
     Ok(decorate_cover(&url, bytes))
 }
 
-/// 拿到原图后裁圆角（列表用），播放页大封面额外裁一份正圆。
+/// 拿到原图后裁圆角（列表用），播放页大封面额外裁一份正圆，并提取可视化配色。
 fn decorate_cover(url: &str, bytes: Vec<u8>) -> CoverImage {
     let size = cover_size(url);
     let rounded = size.and_then(|size| avatar::rounded(&bytes, size.clamp(16, 512), 0.12));
     let circle = (size == Some(600))
         .then(|| avatar::round(&bytes, 600))
         .flatten();
+    // 只有播放页用的大封面（600）需要换肤；列表小封面跳过这一步。
+    let palette = (size == Some(600))
+        .then(|| CoverPalette::from_image(&bytes))
+        .flatten();
 
     CoverImage {
         bytes: rounded.unwrap_or(bytes),
         circle,
+        palette,
     }
 }
 
@@ -7000,11 +7610,117 @@ mod queue_tests {
     }
 
     #[test]
+    fn keyboard_shortcuts_map_to_playback_actions() {
+        use iced::keyboard::key::Named;
+        use iced::keyboard::{Key, Modifiers};
+        assert_eq!(
+            shortcut_for_key(Key::Named(Named::Space), Modifiers::empty()),
+            Some(Shortcut::PlayPause)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Character(" "), Modifiers::empty()),
+            Some(Shortcut::PlayPause)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Named(Named::ArrowRight), Modifiers::CTRL),
+            Some(Shortcut::Next)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Named(Named::ArrowLeft), Modifiers::CTRL),
+            Some(Shortcut::Previous)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Character("l"), Modifiers::CTRL),
+            Some(Shortcut::Next)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Character("h"), Modifiers::CTRL),
+            Some(Shortcut::Previous)
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Character("l"), Modifiers::empty()),
+            None
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Named(Named::ArrowRight), Modifiers::empty()),
+            None
+        );
+        assert_eq!(
+            shortcut_for_key(Key::Named(Named::Space), Modifiers::CTRL),
+            None
+        );
+        // 松开事件忽略修饰键，保证按住 Ctrl 切换焦点后状态也能清掉。
+        assert_eq!(
+            release_shortcut_for_key(Key::Character("l")),
+            Some(Shortcut::Next)
+        );
+        assert_eq!(
+            release_shortcut_for_key(Key::Named(Named::ArrowLeft)),
+            Some(Shortcut::Previous)
+        );
+    }
+
+    #[test]
+    fn lyric_impulse_grows_with_length_and_punctuation() {
+        assert_eq!(lyric_impulse("   ", None), 0.0);
+        let short = lyric_impulse("a", None);
+        let long = lyric_impulse("把所有的思念都写进这首歌里", None);
+        assert!(long > short);
+        let excited = lyric_impulse("冲啊！！！", None);
+        assert!(excited > lyric_impulse("冲啊", None));
+        assert!(lyric_impulse("hello", Some("你好，世界")) > lyric_impulse("hello", None));
+    }
+
+    #[test]
     fn shuffle_button_cycles_through_shuffle_heartbeat_off() {
         assert_eq!(next_shuffle_step(false, false), ShuffleStep::Shuffle);
         assert_eq!(next_shuffle_step(true, false), ShuffleStep::Heartbeat);
         assert_eq!(next_shuffle_step(true, true), ShuffleStep::Off);
         assert_eq!(next_shuffle_step(false, true), ShuffleStep::Off);
+    }
+
+    fn analysis(bpm: f32, energy: f32) -> TrackAnalysis {
+        TrackAnalysis {
+            bpm,
+            energy,
+            curve: vec![0.5; 4],
+        }
+    }
+
+    #[test]
+    fn smart_dj_orders_by_bpm_and_energy() {
+        let songs = queue(&[1, 2, 3, 4]);
+        let mut store = AnalysisStore::default();
+        store.insert(1, analysis(120.0, 0.5));
+        store.insert(2, analysis(175.0, 0.9));
+        store.insert(3, analysis(122.0, 0.52));
+        store.insert(4, analysis(121.0, 0.48));
+        // 后续下标 1..=3：先选最接近的歌曲 4（下标 3），再选 3，最后跳到 2。
+        assert_eq!(smart_queue_order(&songs, 0, &store), Some(vec![3, 2, 1]));
+    }
+
+    #[test]
+    fn smart_dj_appends_unanalyzed_songs_in_order() {
+        let songs = queue(&[1, 2, 3, 4, 5]);
+        let mut store = AnalysisStore::default();
+        store.insert(1, analysis(120.0, 0.5));
+        store.insert(3, analysis(130.0, 0.5));
+        store.insert(5, analysis(119.0, 0.5));
+        // 有数据的先排（5 最接近 120，其次 3），没数据的 2、4 按原顺序接后面。
+        assert_eq!(smart_queue_order(&songs, 0, &store), Some(vec![4, 2, 1, 3]));
+    }
+
+    #[test]
+    fn smart_dj_needs_analysis() {
+        let songs = queue(&[1, 2, 3]);
+        assert_eq!(
+            smart_queue_order(&songs, 0, &AnalysisStore::default()),
+            None
+        );
+        assert_eq!(
+            smart_queue_order(&songs, 2, &AnalysisStore::default()),
+            None
+        );
     }
 
     #[test]

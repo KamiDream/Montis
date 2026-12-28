@@ -19,6 +19,9 @@ image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
+tokio = { version = "1", features = ["rt"] }
+# Linux 桌面媒体控制（MPRIS）与媒体键；使用纯 Rust 的 zbus 后端。
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 bytemuck = { version = "1", features = ["derive"] }
 # 读取本地音乐文件的标签与内嵌封面；0.22.2 是最后一个不强制要求 Rust 1.85 的版本。
 lofty = "=0.22.2"

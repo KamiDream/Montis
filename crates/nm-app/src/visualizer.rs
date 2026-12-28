@@ -190,6 +190,8 @@ pub struct VisualizerConfig {
     pub burst_life: f32,
     /// 高刷新率（120fps）；关闭时锁 60fps。
     pub high_fps: bool,
+    /// 从当前专辑封面取色换肤；关闭时使用下方选中的内置配色。
+    pub cover_theme: bool,
     pub palette: Palette,
 }
 
@@ -221,6 +223,7 @@ impl Default for VisualizerConfig {
             burst_speed: 1.0,
             burst_life: 1.0,
             high_fps: false,
+            cover_theme: true,
             palette: Palette::Neon,
         }
     }
@@ -415,6 +418,7 @@ pub enum VisualToggle {
     Particles,
     Burst,
     HighFps,
+    CoverTheme,
 }
 
 fn normalize(value: f32, range: (f32, f32)) -> f32 {

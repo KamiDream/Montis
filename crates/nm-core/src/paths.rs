@@ -61,6 +61,11 @@ impl AppPaths {
         self.config_dir.join("liked-export.json")
     }
 
+    /// 曲目能量分析缓存（BPM、能量与能量曲线）。
+    pub fn analysis_file(&self) -> PathBuf {
+        self.config_dir.join("analysis.json")
+    }
+
     /// 缓存根目录：Linux 下为 `~/.cache/melody/`，不跟配置混在一起。
     pub fn cache_dir(&self) -> PathBuf {
         dirs::cache_dir()

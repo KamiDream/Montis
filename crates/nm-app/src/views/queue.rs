@@ -106,6 +106,21 @@ fn header(app: &App) -> Element<'_> {
         row![].into()
     };
 
+    // 智能 DJ：分析后续歌曲的 BPM / 能量（必要时先后台下载分析）。
+    let smart: Element<'_> = if total > 1 {
+        let (label, color) = if app.smart_dj_busy {
+            ("分析中…", theme::DIM2)
+        } else {
+            ("智能DJ", theme::ACCENT_DARK)
+        };
+        mouse_area(text(label).size(11).color(color))
+            .on_press(Message::SmartDjSort)
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    } else {
+        row![].into()
+    };
+
     column![
         row![
             column![
@@ -125,7 +140,7 @@ fn header(app: &App) -> Element<'_> {
                 .interaction(mouse::Interaction::Pointer),
         ]
         .align_y(Alignment::Center),
-        row![mode_pills(app), horizontal_space(), locate, clear]
+        row![mode_pills(app), horizontal_space(), smart, locate, clear]
             .spacing(12)
             .align_y(Alignment::Center),
     ]

@@ -334,36 +334,38 @@ fn audio_thread(rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
     drop(stream);
 }
 
+/// 把音频字节解码成统一的 f32 采样源（播放与能量分析共用）。
+///
+/// 网易云的 mp3 / flac 与 B 站的 DASH 音轨都要能 seek：
+/// rodio 的 `Decoder` 包装器报不出字节长度，FLAC 无法二分定位、fMP4 甚至
+/// 初始化就失败，所以这两类容器走自己的 symphonia 数据源。
+pub(crate) fn decode_source(bytes: Vec<u8>) -> Result<Box<dyn Source<Item = f32> + Send>, String> {
+    if crate::mp4::is_mp4(&bytes) {
+        crate::mp4::SymphoniaSource::open(bytes, "m4a")
+            .map(|source| Box::new(source) as Box<dyn Source<Item = f32> + Send>)
+            .map_err(|error| format!("无法解码这首歌曲：{error}"))
+    } else if crate::mp4::is_flac(&bytes) {
+        crate::mp4::SymphoniaSource::open(bytes, "flac")
+            .map(|source| Box::new(source) as Box<dyn Source<Item = f32> + Send>)
+            .map_err(|error| format!("无法解码这首歌曲：{error}"))
+    } else {
+        Decoder::new(Cursor::new(bytes))
+            .map(|decoder| {
+                Box::new(decoder.convert_samples::<f32>()) as Box<dyn Source<Item = f32> + Send>
+            })
+            .map_err(|error| format!("无法解码这首歌曲：{error}"))
+    }
+}
+
 fn load(sink: &Sink, shared: &Arc<Shared>, bytes: Vec<u8>) {
     sink.stop();
     shared.reset_spectrum();
 
-    // 网易云的 mp3 / flac 与 B 站的 DASH 音轨都要能 seek：
-    // rodio 的 `Decoder` 包装器报不出字节长度，FLAC 无法二分定位、fMP4 甚至
-    // 初始化就失败，所以这两类容器走自己的 symphonia 数据源。
-    let source: Box<dyn Source<Item = f32> + Send> = if crate::mp4::is_mp4(&bytes) {
-        match crate::mp4::SymphoniaSource::open(bytes, "m4a") {
-            Ok(source) => Box::new(source),
-            Err(error) => {
-                shared.fail(format!("无法解码这首歌曲：{error}"));
-                return;
-            }
-        }
-    } else if crate::mp4::is_flac(&bytes) {
-        match crate::mp4::SymphoniaSource::open(bytes, "flac") {
-            Ok(source) => Box::new(source),
-            Err(error) => {
-                shared.fail(format!("无法解码这首歌曲：{error}"));
-                return;
-            }
-        }
-    } else {
-        match Decoder::new(Cursor::new(bytes)) {
-            Ok(decoder) => Box::new(decoder.convert_samples::<f32>()),
-            Err(error) => {
-                shared.fail(format!("无法解码这首歌曲：{error}"));
-                return;
-            }
+    let source = match decode_source(bytes) {
+        Ok(source) => source,
+        Err(error) => {
+            shared.fail(error);
+            return;
         }
     };
 

@@ -99,11 +99,29 @@ pub fn dark_fade(alpha: f32) -> container::Style {
     }
 }
 
-/// 「正在播放」页的深色遮罩：让封面变成氛围背景。
-pub fn scrim(_theme: &Theme) -> container::Style {
+/// 「正在播放」页的深色遮罩：让封面变成氛围背景；可按封面取色轻微染色。
+/// 没有取色时保持原来的深靛蓝。
+pub fn scrim_tinted(accent: Option<[f32; 3]>) -> container::Style {
+    let base = [NIGHT.r, NIGHT.g, NIGHT.b];
+    let color = match accent {
+        Some(accent) => {
+            let k = 0.16;
+            [
+                base[0] + (accent[0] - base[0]) * k,
+                base[1] + (accent[1] - base[1]) * k,
+                base[2] + (accent[2] - base[2]) * k,
+            ]
+        }
+        None => base,
+    };
     container::Style {
         text_color: Some(Color::WHITE),
-        background: Some(Background::Color(Color { a: 0.93, ..NIGHT })),
+        background: Some(Background::Color(Color {
+            a: 0.93,
+            r: color[0].clamp(0.0, 1.0),
+            g: color[1].clamp(0.0, 1.0),
+            b: color[2].clamp(0.0, 1.0),
+        })),
         border: Border::default(),
         shadow: Shadow::default(),
     }

@@ -1464,6 +1464,23 @@ fn run_action<P, C>(
             }
             window::Action::Screenshot(id, channel) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    // `compositor.screenshot` re-renders the layers kept in the
+                    // renderer instead of presenting a new frame. If the UI tree
+                    // changed since the last draw (for example while scrolling a
+                    // virtualized list), those layers still reference paragraphs
+                    // that have already been dropped. Draw the current
+                    // interface first so the capture reflects the latest UI.
+                    if let Some(ui) = interfaces.get_mut(&id) {
+                        let _ = ui.draw(
+                            &mut window.renderer,
+                            window.state.theme(),
+                            &renderer::Style {
+                                text_color: window.state.text_color(),
+                            },
+                            window.state.cursor(),
+                        );
+                    }
+
                     let bytes = compositor.screenshot(
                         &mut window.renderer,
                         &mut window.surface,

@@ -16,6 +16,7 @@ use iced::widget::shader::{wgpu, Primitive, Program, Shader, Storage, Viewport};
 use iced::Rectangle;
 
 use crate::app::Message;
+use crate::cover_palette::sample_colors;
 use crate::ring::RingScene;
 use crate::visualizer::{VisualizerConfig, AFTERGLOW_RANGE, HEIGHT_RANGE, SIZE_RANGE};
 
@@ -135,6 +136,8 @@ pub struct VizPrimitive {
 pub struct VizProgram<'a> {
     pub scene: &'a RingScene,
     pub config: &'a VisualizerConfig,
+    /// 已经解析好的三段色标（内置配色或封面取色）。
+    pub palette: [[f32; 3]; 3],
     /// 环形几何的参考边长。画布可以比它大（铺满窗口），环仍按这个尺寸绘制。
     pub stage: f32,
     /// 圆心相对画布中心的偏移（像素）。
@@ -207,7 +210,7 @@ impl<'a> Program<Message> for VizProgram<'a> {
         let sector = TAU / count.max(1) as f32;
         let bar_width = (radius_base * sector * 0.42).max(0.9);
         let rotation = self.scene.rotation;
-        let palette = config.palette;
+        let palette = &self.palette;
 
         // ---- 条 ----
         let mut bars = Vec::with_capacity(count);
@@ -222,7 +225,7 @@ impl<'a> Program<Message> for VizProgram<'a> {
                 cx + cos * (radius_base + len),
                 cy + sin * (radius_base + len),
             ];
-            let color = palette.color_at(index as f32 / (count.max(2) - 1) as f32);
+            let color = sample_colors(palette, index as f32 / (count.max(2) - 1) as f32);
             bars.push(BarInstance {
                 p0,
                 p1,
@@ -236,7 +239,7 @@ impl<'a> Program<Message> for VizProgram<'a> {
         // ---- 顶端连线：每段两层（外晕 + 芯） ----
         let mut links = Vec::with_capacity(count * 2);
         if config.links && count > 2 {
-            let mid = palette.color_at(0.5);
+            let mid = sample_colors(palette, 0.5);
             let color = [
                 mid[0] + (1.0 - mid[0]) * 0.15,
                 mid[1] + (1.0 - mid[1]) * 0.15,
@@ -261,7 +264,7 @@ impl<'a> Program<Message> for VizProgram<'a> {
         for particle in self.scene.particles.iter().take(MAX_PARTICLES) {
             let (sin, cos) = particle.angle.sin_cos();
             let radius = particle.radius * radius_outer;
-            let color = palette.color_at(particle.color_t);
+            let color = sample_colors(palette, particle.color_t);
             particles.push(ParticleInstance {
                 center: [cx + cos * radius, cy + sin * radius],
                 radius: particle.size,
@@ -280,13 +283,13 @@ impl<'a> Program<Message> for VizProgram<'a> {
 
         let mut stops = [[0.0f32; 4]; CENTER_STOPS];
         let mut stop_count = 0u32;
-        for (slot, color) in stops.iter_mut().zip(palette.colors().iter()) {
+        for (slot, color) in stops.iter_mut().zip(palette.iter()) {
             *slot = [color[0], color[1], color[2], 1.0];
             stop_count += 1;
         }
         let mut ring_colors = [[0.0f32; 4]; CENTER_RINGS];
         for (slot, index) in ring_colors.iter_mut().zip(0..CENTER_RINGS) {
-            let color = palette.color_at(index as f32 / (CENTER_RINGS - 1) as f32);
+            let color = sample_colors(palette, index as f32 / (CENTER_RINGS - 1) as f32);
             *slot = [color[0], color[1], color[2], 1.0];
         }
         let center = CenterUniforms {
@@ -298,7 +301,7 @@ impl<'a> Program<Message> for VizProgram<'a> {
             ring_inner: label_radius * 1.12,
             ring_outer: center_radius * 0.99,
             bass,
-            glow: config.center_glow.clamp(0.0, 2.0),
+            glow: config.center_glow.clamp(0.0, 2.0) * (1.0 + self.scene.lyric_boost() * 0.35),
             stop_count,
             _pad: [0],
             stops,
@@ -318,7 +321,9 @@ impl<'a> Program<Message> for VizProgram<'a> {
         let aberration = config.aberration.clamp(0.0, 1.0) * crt * ABERRATION_MAX;
         // 辉光跟着低频轻微呼吸：鼓点进来时整体更亮，安静时收回去。
         let energy = self.scene.bass().clamp(0.0, 1.0);
-        let bloom = BLOOM_STRENGTH * config.glow.clamp(0.0, 2.0) * (0.82 + energy * 0.36);
+        let lyric = self.scene.lyric_boost();
+        let bloom =
+            BLOOM_STRENGTH * config.glow.clamp(0.0, 2.0) * (0.82 + energy * 0.36 + lyric * 0.24);
 
         VizPrimitive {
             viewport: ViewportUniform {
@@ -344,12 +349,14 @@ impl<'a> Program<Message> for VizProgram<'a> {
 pub fn widget<'a>(
     scene: &'a RingScene,
     config: &'a VisualizerConfig,
+    palette: [[f32; 3]; 3],
     stage: f32,
     offset: [f32; 2],
 ) -> Shader<Message, VizProgram<'a>> {
     Shader::new(VizProgram {
         scene,
         config,
+        palette,
         stage,
         offset,
     })

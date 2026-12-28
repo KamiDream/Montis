@@ -77,6 +77,8 @@ pub struct RingScene {
     pub last_dt: f32,
     /// 已检测到的鼓点次数（调试 / 测试）。
     pub beats: u64,
+    /// 歌词换句触发的短暂脉冲（0~1），驱动亮度、粒子与自转。
+    lyric_boost: f32,
     /// 当前画布信息；由播放页每帧写入，用于把粒子裁到屏幕边缘。
     view: ViewBounds,
     /// 重采样后的目标电平（复用缓冲，避免每帧分配）。
@@ -96,6 +98,7 @@ impl RingScene {
             bass: 0.0,
             last_dt: 1.0 / 60.0,
             beats: 0,
+            lyric_boost: 0.0,
             view: ViewBounds::default(),
             target: Vec::new(),
             bass_avg: 0.0,
@@ -114,6 +117,42 @@ impl RingScene {
         self.since_beat = 99.0;
         self.bass = 0.0;
         self.beats = 0;
+        self.lyric_boost = 0.0;
+    }
+
+    /// 歌词换句时给场景一个短暂脉冲：喷出粒子，并提高亮度与自转。
+    pub fn lyric_excite(&mut self, strength: f32, config: &VisualizerConfig) {
+        let strength = strength.clamp(0.0, 1.0);
+        if strength <= 0.0 {
+            return;
+        }
+        self.lyric_boost = self.lyric_boost.max(strength);
+        if !config.particles && !config.burst {
+            return;
+        }
+
+        let total = ((10.0 + 64.0 * strength).round() as usize)
+            .min(MAX_BURST)
+            .min(MAX_PARTICLES.saturating_sub(self.particles.len()));
+        let speed_scale = config.particle_speed.clamp(0.2, 4.0);
+        let life_scale = config.particle_life.clamp(0.2, 4.0);
+        for _ in 0..total {
+            let ttl = self.rng.range_f32(0.7, 1.6) * life_scale;
+            self.particles.push(Particle {
+                angle: self.rng.range_f32(0.0, TAU as f32),
+                radius: self.rng.range_f32(0.58, 0.96),
+                speed: (0.22 + self.rng.range_f32(0.0, 0.34) + strength * 0.28) * speed_scale,
+                life: 0.0,
+                ttl,
+                size: self.rng.range_f32(1.0, 2.8),
+                color_t: self.rng.range_f32(0.0, 1.0),
+            });
+        }
+    }
+
+    /// 当前歌词脉冲强度（0~1）。
+    pub fn lyric_boost(&self) -> f32 {
+        self.lyric_boost
     }
 
     /// 推进一帧。`dt` 单位秒，`bands` 是 DSP 输出的 0~1 电平。
@@ -144,9 +183,15 @@ impl RingScene {
             *trail += (*shown - *trail) * follow;
         }
 
-        // 自转：0.4 rad/s ≈ 16 秒一圈。
+        // 歌词触发的脉冲：换句时短暂加成，随后衰减。
+        self.lyric_boost *= (-2.4 * dt).exp();
+        if self.lyric_boost < 0.001 {
+            self.lyric_boost = 0.0;
+        }
+
+        // 自转：0.4 rad/s ≈ 16 秒一圈；歌词重音时稍微加快。
         if config.rotate {
-            let speed = 0.4 * config.rotate_speed.clamp(0.1, 4.0);
+            let speed = 0.4 * config.rotate_speed.clamp(0.1, 4.0) + self.lyric_boost * 0.9;
             self.rotation = (self.rotation + dt * speed) % TAU as f32;
         }
 
@@ -213,7 +258,7 @@ impl RingScene {
             return;
         }
         let attempts = {
-            let base = 4.0 + count as f32 * 0.06;
+            let base = (4.0 + count as f32 * 0.06) * (1.0 + self.lyric_boost * 1.6);
             let density = config.particle_amount.clamp(0.0, 2.5);
             if density <= 0.0 {
                 return;
@@ -434,6 +479,19 @@ mod tests {
             scene.update(0.016, &loud, &config);
         }
         assert!(scene.particles.is_empty(), "关闭持续粒子后不应再生成");
+    }
+
+    #[test]
+    fn lyric_excite_boosts_and_decays() {
+        let config = VisualizerConfig::default();
+        let mut scene = RingScene::new();
+        scene.lyric_excite(0.9, &config);
+        assert!(scene.lyric_boost() > 0.5);
+        assert!(!scene.particles.is_empty());
+        for _ in 0..200 {
+            scene.update(0.05, &[0.0; 72], &config);
+        }
+        assert!(scene.lyric_boost() < 0.01);
     }
 
     #[test]
