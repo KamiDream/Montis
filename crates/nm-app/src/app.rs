@@ -2343,9 +2343,6 @@ impl App {
             Message::LocateQueueTrack => self.locate_queue_track(),
             Message::CycleShuffleMode => self.cycle_shuffle_mode(),
             Message::CycleRepeat => {
-                if self.drop_heartbeat() {
-                    self.show_toast("已退出心动模式");
-                }
                 self.player.mode.repeat = self.player.mode.repeat.next();
                 self.mark_player_dirty();
                 Task::none()
@@ -4807,9 +4804,9 @@ impl App {
         if songs.is_empty() || index >= songs.len() {
             return Task::none();
         }
-        // 从心动模式切到普通队列：恢复进入前的随机 / 循环设置，丢弃心动现场。
+        // 从心动模式切到普通队列：恢复进入前的随机设置，丢弃心动现场。
         if let Some(previous) = self.take_heartbeat() {
-            self.player.mode = previous.mode;
+            self.restore_heartbeat_mode(&previous);
         }
         self.player.queue = songs;
         self.player.index = index;
@@ -4990,11 +4987,9 @@ impl App {
         self.player.queue = queue;
         self.player.index = 0;
         self.player.history.clear();
-        // 心动模式按顺序播放，播到队尾自动续歌；退出时恢复原来的随机 / 循环设置。
-        self.player.mode = PlayMode {
-            shuffle: false,
-            repeat: RepeatMode::Off,
-        };
+        // 心动模式按顺序播放，播到队尾自动续歌；
+        // 随机由心动模式接管，循环模式保留（允许单曲循环与心动叠加）。
+        self.player.mode.shuffle = false;
         self.player.fm_queue = false;
         self.player.fm_fetching = false;
         self.player.heart_queue = true;
@@ -5099,7 +5094,7 @@ impl App {
             self.mark_player_dirty();
             return Task::none();
         };
-        self.player.mode = previous.mode;
+        self.restore_heartbeat_mode(&previous);
         if previous.queue.is_empty() {
             self.mark_player_dirty();
             return Task::none();
@@ -5117,7 +5112,7 @@ impl App {
     /// 心动模式自行结束（没有更多推荐 / 续歌失败）：保留当前队列，只收起模式。
     fn stop_heartbeat_with(&mut self, message: impl Into<String>) -> Task<Message> {
         if let Some(previous) = self.take_heartbeat() {
-            self.player.mode = previous.mode;
+            self.restore_heartbeat_mode(&previous);
         }
         self.mark_player_dirty();
         self.show_toast(message);
@@ -5137,15 +5132,10 @@ impl App {
         self.player.heart_previous.take()
     }
 
-    /// 切到随机 / 循环时退出心动模式：丢弃旧队列现场，保留当前队列。
-    /// 返回是否原本就在心动模式（或正在开启）。
-    fn drop_heartbeat(&mut self) -> bool {
-        let active = self.player.heart_queue || self.player.heart_fetching;
-        if !active {
-            return false;
-        }
-        self.take_heartbeat();
-        true
+    /// 退出心动模式时恢复进入前的随机开关。
+    /// 循环模式是用户全局偏好，且允许与心动模式叠加，所以保留当前值。
+    fn restore_heartbeat_mode(&mut self, previous: &HeartbeatSnapshot) {
+        self.player.mode.shuffle = previous.mode.shuffle;
     }
 
     /// 把一首歌插到当前播放项后面（「添加到下一首」）；当前没有歌曲时直接开始播放。
@@ -5192,7 +5182,7 @@ impl App {
         self.player.pause_after_load = false;
         self.player.loaded_quality.clear();
         if let Some(previous) = self.take_heartbeat() {
-            self.player.mode = previous.mode;
+            self.restore_heartbeat_mode(&previous);
         }
         self.player.fm_queue = false;
         self.player.fm_fetching = false;
@@ -5586,7 +5576,13 @@ impl App {
 
     /// 计算按当前播放模式应该接上的下一首。
     fn planned_next_target(&self) -> Option<NextTrackTarget> {
-        let index = next_index(self.player.mode, self.player.queue.len(), self.player.index)?;
+        let len = self.player.queue.len();
+        let index = next_advance_index(
+            self.player.heart_queue,
+            self.player.mode,
+            len,
+            self.player.index,
+        )?;
         let song = self.player.queue.get(index)?;
         Some(NextTrackTarget {
             index,
@@ -5721,13 +5717,19 @@ impl App {
         self.player.auto_skips = 0;
         let mode = self.player.mode;
         let len = self.player.queue.len();
-        let planned = if mode.repeat == RepeatMode::One {
-            self.player.next_up = None;
-            None
-        } else {
+        let next = if self.player.heart_queue {
+            // 心动模式下始终接心动队列的下一首，单曲循环不能拦住它。
             self.current_next_up().map(|target| target.index)
+        } else {
+            let planned = if mode.repeat == RepeatMode::One {
+                self.player.next_up = None;
+                None
+            } else {
+                self.current_next_up().map(|target| target.index)
+            };
+            planned.or_else(|| skip_index(mode, len, self.player.index))
         };
-        match planned.or_else(|| skip_index(mode, len, self.player.index)) {
+        match next {
             Some(next) => self.switch_to(next),
             None => self.refill_auto_queue(),
         }
@@ -5762,7 +5764,11 @@ impl App {
 
     /// VIP / 购买 / 无版权歌曲：不报错，直接切到下一首并弹一个悬浮提示。
     fn auto_skip(&mut self, reason: String) -> Task<Message> {
-        let next = skip_index(self.player.mode, self.player.queue.len(), self.player.index);
+        let next = if self.player.heart_queue {
+            heartbeat_next_index(self.player.queue.len(), self.player.index)
+        } else {
+            skip_index(self.player.mode, self.player.queue.len(), self.player.index)
+        };
         let can_refill = next.is_none()
             && ((self.player.fm_queue && !self.player.fm_fetching)
                 || (self.player.heart_queue && !self.player.heart_fetching));
@@ -5847,7 +5853,8 @@ impl App {
         }
 
         // 从头再往前：列表循环 / 单曲循环都算“还在循环”，手动切歌应该回到队尾。
-        if matches!(self.player.mode.repeat, RepeatMode::All | RepeatMode::One)
+        if !self.player.heart_queue
+            && matches!(self.player.mode.repeat, RepeatMode::All | RepeatMode::One)
             && self.player.queue.len() > 1
         {
             self.player.index = self.player.queue.len() - 1;
@@ -6017,7 +6024,7 @@ impl App {
         self.player.fm_queue = false;
         self.player.fm_fetching = false;
         if let Some(previous) = self.take_heartbeat() {
-            self.player.mode = previous.mode;
+            self.restore_heartbeat_mode(&previous);
         }
         self.player.auto_skips = 0;
         self.player.spectrum = vec![0.0; BAND_COUNT];
@@ -6486,6 +6493,26 @@ fn next_index(mode: PlayMode, len: usize, index: usize) -> Option<usize> {
         RepeatMode::Off => (index + 1 < len).then_some(index + 1),
         RepeatMode::All => Some((index + 1) % len),
         RepeatMode::One => Some(index),
+    }
+}
+
+/// 心动模式自带续歌：下一首总是心动队列中的下一首，
+/// 单曲循环等队列规则不能拦住它；刷新由心动续歌负责。
+fn heartbeat_next_index(len: usize, index: usize) -> Option<usize> {
+    (index + 1 < len).then_some(index + 1)
+}
+
+/// 当前实际使用的下一首规则：心动模式优先，其余照常按 `next_index`。
+fn next_advance_index(
+    heart_queue: bool,
+    mode: PlayMode,
+    len: usize,
+    index: usize,
+) -> Option<usize> {
+    if heart_queue {
+        heartbeat_next_index(len, index)
+    } else {
+        next_index(mode, len, index)
     }
 }
 
@@ -7553,6 +7580,21 @@ mod queue_tests {
     #[test]
     fn repeat_one_stays_on_the_same_song() {
         assert_eq!(next_index(mode(false, RepeatMode::One), 3, 1), Some(1));
+    }
+
+    #[test]
+    fn heartbeat_next_advances_in_order_even_with_single_repeat() {
+        let one = mode(false, RepeatMode::One);
+        assert_eq!(next_advance_index(true, one, 3, 0), Some(1));
+        assert_eq!(next_advance_index(true, one, 3, 1), Some(2));
+        // 心动模式队尾交给续歌，而不是回到队首。
+        assert_eq!(next_advance_index(true, one, 3, 2), None);
+        assert_eq!(
+            next_advance_index(true, mode(false, RepeatMode::All), 3, 2),
+            None
+        );
+        // 普通队列仍然遵守单曲循环。
+        assert_eq!(next_advance_index(false, one, 3, 1), Some(1));
     }
 
     #[test]
