@@ -365,12 +365,14 @@ impl RingScene {
 
     fn detect_beat(&mut self, dt: f32, config: &VisualizerConfig, bass: f64) {
         let sens = config.sensitivity.clamp(0.0, 1.0) as f64;
-        let base_refractory = 0.36 + (0.07 - 0.36) * sens;
+        let base_refractory = (0.36 + (0.07 - 0.36) * sens) as f32;
         // 高 BPM：按最近拍间隔收紧不应期，避免漏拍或连续误触发。
         let refractory = if self.beat_interval > 0.0 {
-            (self.beat_interval * 0.62).clamp(0.09, base_refractory as f32)
+            // 高灵敏度下 base_refractory 可能低于 0.09，下限不能超过上限。
+            let lower = 0.09_f32.min(base_refractory);
+            (self.beat_interval * 0.62).clamp(lower, base_refractory)
         } else {
-            base_refractory as f32
+            base_refractory
         };
         self.since_beat += dt;
 
@@ -663,6 +665,19 @@ mod tests {
 
         assert!(run(0.10, 0.30) > 0, "安静歌曲的相对鼓点应能触发");
         assert!(run(0.60, 0.80) > 0, "响亮歌曲的相对鼓点应能触发");
+    }
+
+    #[test]
+    fn high_sensitivity_does_not_panic_in_refractory_clamp() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: true,
+            sensitivity: 1.0,
+            ..VisualizerConfig::default()
+        };
+        let mut scene = RingScene::new();
+        scene.beat_interval = 0.1;
+        scene.detect_beat(0.016, &config, 0.5);
     }
 
     #[test]
