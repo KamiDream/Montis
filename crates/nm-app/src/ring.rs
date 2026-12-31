@@ -22,6 +22,9 @@ const RELEASE_RATE: f64 = 6.5;
 /// 中心圆低频的平滑速度：高 BPM 下避免封面跟着每一下鼓点抖动。
 const CENTER_ATTACK_RATE: f32 = 14.0;
 const CENTER_RELEASE_RATE: f32 = 4.5;
+/// 频谱处理器的攻击平滑（60fps 下 0.75/帧）折算成的连续时间速率。
+/// 用它把两帧之间的低频增量还原成与帧率无关的 onset 幅度。
+const BEAT_ATTACK_RATE: f64 = 80.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Particle {
@@ -93,6 +96,11 @@ pub struct RingScene {
     /// 重采样后的目标电平（复用缓冲，避免每帧分配）。
     target: Vec<f64>,
     bass_avg: f64,
+    /// 低频电平的波动幅度（ EMA 标准差估计），用于自适应鼓点阈值。
+    bass_dev: f64,
+    prev_bass: f64,
+    /// 是否已经用第一帧建立了当前歌曲的低频基线。
+    beat_seeded: bool,
     since_beat: f32,
     rng: Rng,
 }
@@ -114,6 +122,9 @@ impl RingScene {
             view: ViewBounds::default(),
             target: Vec::new(),
             bass_avg: 0.0,
+            bass_dev: 0.0,
+            prev_bass: 0.0,
+            beat_seeded: false,
             since_beat: 99.0,
             rng: Rng::new(0x9E37_79B9_7F4A_7C15),
         }
@@ -126,6 +137,9 @@ impl RingScene {
         self.target.clear();
         self.particles.clear();
         self.bass_avg = 0.0;
+        self.bass_dev = 0.0;
+        self.prev_bass = 0.0;
+        self.beat_seeded = false;
         self.since_beat = 99.0;
         self.bass = 0.0;
         self.center_bass = 0.0;
@@ -234,7 +248,9 @@ impl RingScene {
             self.emit(dt, config);
         }
         if config.burst {
-            self.detect_beat(dt, config, bass);
+            // 鼓点检测用未经过环形条额外释放平滑的原始低频，拍点更及时。
+            let beat_bass = self.beat_bass_level();
+            self.detect_beat(dt, config, beat_bass);
         }
     }
 
@@ -246,6 +262,15 @@ impl RingScene {
         }
         let low = ((count as f64 * 0.08).round() as usize).max(1).min(count);
         self.shown[..low].iter().sum::<f64>() / low as f64
+    }
+
+    fn beat_bass_level(&self) -> f64 {
+        let count = self.target.len();
+        if count == 0 {
+            return 0.0;
+        }
+        let low = ((count as f64 * 0.08).round() as usize).max(1).min(count);
+        self.target[..low].iter().sum::<f64>() / low as f64
     }
 
     /// 写入当前画布的像素范围与环半径，粒子飞出这块矩形才移除。
@@ -340,7 +365,6 @@ impl RingScene {
 
     fn detect_beat(&mut self, dt: f32, config: &VisualizerConfig, bass: f64) {
         let sens = config.sensitivity.clamp(0.0, 1.0) as f64;
-        let threshold = 1.55 + (1.04 - 1.55) * sens;
         let base_refractory = 0.36 + (0.07 - 0.36) * sens;
         // 高 BPM：按最近拍间隔收紧不应期，避免漏拍或连续误触发。
         let refractory = if self.beat_interval > 0.0 {
@@ -350,17 +374,43 @@ impl RingScene {
         };
         self.since_beat += dt;
 
-        if self.bass_avg > 0.0
-            && bass > self.bass_avg * threshold
-            && bass > 0.15
-            && self.since_beat > refractory
-        {
-            let gap = self.since_beat;
-            if gap >= 0.09 && gap < 2.0 {
+        // 第一帧先建立当前歌曲的低频基线；静音后的第一下鼓点仍按上升沿检测。
+        if !self.beat_seeded {
+            self.beat_seeded = true;
+            self.bass_avg = bass;
+            self.bass_dev = 0.0;
+            self.prev_bass = bass;
+        }
+
+        // 每首歌 / 每段的低频响度和动态范围不同：阈值 = 自适应基线 +
+        // 自适应波动幅度，而不是写死的倍率；同时要求电平从下往上穿越阈值，
+        // 避免长音 / 持续鼓点期间反复触发。
+        let deviation_gain = 1.75 - 1.15 * sens;
+        let min_gap = self.bass_avg * (0.10 - 0.05 * sens);
+        let gap = (self.bass_dev * deviation_gain).max(min_gap);
+        let threshold = self.bass_avg + gap;
+        let floor = (self.bass_avg * 0.25).max(0.08);
+        let rising_cross = bass > threshold
+            && self.prev_bass <= threshold
+            && bass > self.prev_bass
+            && bass > floor;
+
+        // 持续重低频（如 EDM sub-bass）下电平不一定掉回阈值以下，
+        // 用归一化后的上升幅度补充 onset 检测，仍按歌曲自身的波动自适应。
+        let attack_k = (1.0 - (-BEAT_ATTACK_RATE * dt as f64).exp()).max(0.3);
+        let onset = (bass - self.prev_bass) / attack_k;
+        let onset_gap = (self.bass_dev * deviation_gain * 0.75)
+            .max(self.bass_avg * (0.12 - 0.06 * sens))
+            .max(0.04);
+        let onset_hit = onset > onset_gap && bass > self.prev_bass && bass > floor;
+
+        if (rising_cross || onset_hit) && self.since_beat > refractory {
+            let beat_gap = self.since_beat;
+            if beat_gap >= 0.09 && beat_gap < 2.0 {
                 self.beat_interval = if self.beat_interval <= 0.0 {
-                    gap
+                    beat_gap
                 } else {
-                    self.beat_interval + (gap - self.beat_interval) * 0.25
+                    self.beat_interval + (beat_gap - self.beat_interval) * 0.25
                 };
             }
             self.since_beat = 0.0;
@@ -368,18 +418,18 @@ impl RingScene {
             self.spawn_burst(config);
         }
 
-        // 高 BPM 时低频参考线跟得更快，否则连续鼓点会把平均线抬高导致漏拍。
+        // 高 BPM 时参考线和波动估计跟得更快，避免连续鼓点抬高基线导致漏拍。
         let urgency = if self.beat_interval > 0.0 {
             ((0.55 - self.beat_interval) / 0.35).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let follow = (dt as f64 * (1.5 + 2.2 * f64::from(urgency))).min(1.0);
-        if self.bass_avg == 0.0 {
-            self.bass_avg = bass;
-        } else {
-            self.bass_avg += (bass - self.bass_avg) * follow;
-        }
+        let deviation = (bass - self.bass_avg).abs();
+        let dev_follow = (dt as f64 * (2.0 + 1.5 * f64::from(urgency))).min(1.0);
+        self.bass_avg += (bass - self.bass_avg) * follow;
+        self.bass_dev += (deviation - self.bass_dev) * dev_follow;
+        self.prev_bass = bass;
     }
 
     /// 鼓点爆发：像参考项目一样从环心附近向四周喷出。
@@ -585,6 +635,113 @@ mod tests {
 
         assert_eq!(run(false), 0, "关闭鼓点爆发后不应检测鼓点");
         assert!(run(true) > 0, "开启后低频骤升应当触发鼓点");
+    }
+
+    #[test]
+    fn drum_detection_adapts_to_quiet_and_loud_songs() {
+        let run = |base: f64, kick: f64| {
+            let config = VisualizerConfig {
+                particles: false,
+                burst: true,
+                sensitivity: 0.6,
+                ..VisualizerConfig::default()
+            };
+            let mut scene = RingScene::new();
+            // 先让这一首的基线稳定下来，再给一记相对鼓点。
+            for _ in 0..180 {
+                scene.update(0.016, &[base; 72], &config);
+            }
+            let before = scene.beats();
+            for _ in 0..3 {
+                scene.update(0.016, &[kick; 72], &config);
+            }
+            for _ in 0..30 {
+                scene.update(0.016, &[base; 72], &config);
+            }
+            scene.beats() - before
+        };
+
+        assert!(run(0.10, 0.30) > 0, "安静歌曲的相对鼓点应能触发");
+        assert!(run(0.60, 0.80) > 0, "响亮歌曲的相对鼓点应能触发");
+    }
+
+    #[test]
+    fn steady_bass_does_not_retrigger_beats() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: true,
+            sensitivity: 0.8,
+            ..VisualizerConfig::default()
+        };
+        let mut scene = RingScene::new();
+        for _ in 0..300 {
+            scene.detect_beat(0.016, &config, 0.6);
+        }
+        let before = scene.beats();
+        for _ in 0..300 {
+            scene.detect_beat(0.016, &config, 0.6);
+        }
+        assert_eq!(scene.beats(), before, "稳定的低频长音不应反复触发鼓点");
+    }
+
+    #[test]
+    fn onset_still_detects_beats_while_bass_stays_loud() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: true,
+            sensitivity: 0.8,
+            ..VisualizerConfig::default()
+        };
+        let mut scene = RingScene::new();
+        for _ in 0..200 {
+            scene.detect_beat(0.016, &config, 0.8);
+        }
+        // 第一下鼓点把电平抬到高位。
+        scene.detect_beat(0.016, &config, 0.95);
+        // 等过不应期，但电平仍维持在高位，没有掉回阈值以下。
+        for _ in 0..12 {
+            scene.detect_beat(0.016, &config, 0.95);
+        }
+        let before = scene.beats();
+        // 高位上再叠一下上升，仍需能检测到。
+        scene.detect_beat(0.016, &config, 1.0);
+        assert_eq!(scene.beats(), before + 1, "持续重低频下的 onset 应能触发");
+        // 保持高位不应重复触发。
+        for _ in 0..100 {
+            scene.detect_beat(0.016, &config, 1.0);
+        }
+        assert_eq!(scene.beats(), before + 1, "保持高位不应重复触发");
+    }
+
+    #[test]
+    fn reset_clears_adaptive_beat_state() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: true,
+            sensitivity: 0.6,
+            ..VisualizerConfig::default()
+        };
+        let mut scene = RingScene::new();
+        for _ in 0..200 {
+            scene.update(0.016, &[0.8; 72], &config);
+        }
+        assert!(scene.bass_avg > 0.5);
+
+        scene.reset();
+        assert_eq!(scene.bass_avg, 0.0);
+        assert_eq!(scene.bass_dev, 0.0);
+        assert_eq!(scene.prev_bass, 0.0);
+        assert!(!scene.beat_seeded);
+
+        // 重置换曲后按新歌的安静基线重新学习，再给一记鼓点仍能触发。
+        for _ in 0..120 {
+            scene.update(0.016, &[0.05; 72], &config);
+        }
+        let before = scene.beats();
+        for _ in 0..3 {
+            scene.update(0.016, &[0.25; 72], &config);
+        }
+        assert!(scene.beats() > before, "重置后新歌曲的鼓点应能正常触发");
     }
 
     #[test]
