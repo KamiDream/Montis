@@ -791,6 +791,10 @@ pub enum Message {
     ToggleMute,
     OpenNowPlaying,
     CloseNowPlaying,
+    /// 正在播放页：切换沉浸模式（隐藏返回与右上角功能区）。
+    ToggleImmersive,
+    /// 退出沉浸模式（Esc）。
+    ExitImmersive,
     ToggleQueue,
     QueuePlay(usize),
     QueueRemove(usize),
@@ -983,6 +987,8 @@ pub struct App {
     pub(crate) screen: Screen,
     /// 页面切换的淡入权重：切换时置 1，随后回落到 0。
     pub(crate) screen_fade: f32,
+    /// 正在播放页的沉浸模式：隐藏返回与右上角功能按钮。
+    pub(crate) immersive: bool,
     /// 首页内容区（歌单首页 ↔ 歌单详情）的淡入权重。
     pub(crate) view_fade: f32,
     pub(crate) cookie_input: String,
@@ -1345,6 +1351,7 @@ impl App {
             screen: Screen::Home,
             // 启动时也做一次淡入，避免首帧硬切。
             screen_fade: 1.0,
+            immersive: false,
             view_fade: 0.0,
             cookie_input: String::new(),
             cookie_busy: false,
@@ -1735,7 +1742,7 @@ impl App {
                 let media_task = self.handle_media_commands();
                 let player_task = {
                     self.flush_seek();
-                    self.refresh_player()
+                    self.refresh_player(dt)
                 };
                 let prefetch_task = self.prefetch_next();
                 // 歌词换句：保留上一行做交叉淡出，避免每句硬切。
@@ -2295,6 +2302,23 @@ impl App {
                 self.show_quality = false;
                 self.show_queue = false;
                 self.go(Screen::Home);
+                Task::none()
+            }
+            Message::ToggleImmersive => {
+                if self.screen != Screen::NowPlaying || self.player.current.is_none() {
+                    return Task::none();
+                }
+                self.immersive = !self.immersive;
+                if self.immersive {
+                    self.show_settings = false;
+                    self.show_quality = false;
+                    self.show_queue = false;
+                    self.show_toast("已进入沉浸模式 · 按 Esc 退出");
+                }
+                Task::none()
+            }
+            Message::ExitImmersive => {
+                self.immersive = false;
                 Task::none()
             }
             Message::ToggleQueue => {
@@ -5827,12 +5851,10 @@ impl App {
         self.start_current()
     }
 
-    /// 播放超过 3 秒时，上一首先回到开头（和主流播放器一致）。
+    /// 上一首：直接切到队列里的上一首；只有已经到队列开头（且没有可回退的历史 /
+    /// 循环）时，才回到当前曲目的开头。
     fn previous_track(&mut self) -> Task<Message> {
         self.player.auto_skips = 0;
-        if self.player.position > Duration::from_secs(3) {
-            return self.restart_current();
-        }
 
         // 随机模式没有固定的“上一首”，按播放历史回退。
         if self.player.mode.shuffle {
@@ -5895,7 +5917,7 @@ impl App {
     }
 
     /// 每次界面 Tick 都同步一次播放器快照与频谱。
-    fn refresh_player(&mut self) -> Task<Message> {
+    fn refresh_player(&mut self, dt: f32) -> Task<Message> {
         let snapshot = self.player.engine.snapshot();
 
         // 曲目元数据（song.dt）比解码器的时长估计可靠：MP3 的 total_duration
@@ -5955,14 +5977,16 @@ impl App {
             if !samples.is_empty() {
                 analyzer.set_sample_rate(sample_rate as usize);
                 let bands = analyzer.bands(samples, channels);
-                processor.process_into(bands, spectrum);
+                processor.process_into_dt(bands, spectrum, f64::from(dt));
             }
         } else if self.player.spectrum.iter().any(|value| *value > 0.001) {
             // 暂停 / 停止时让频谱自然落下，而不是瞬间归零。
             const SILENCE: [f64; BAND_COUNT] = [0.0; BAND_COUNT];
-            self.player
-                .processor
-                .process_into(&SILENCE, &mut self.player.spectrum);
+            self.player.processor.process_into_dt(
+                &SILENCE,
+                &mut self.player.spectrum,
+                f64::from(dt),
+            );
         }
 
         // 演示模式没有音源：喂一段缓慢变化的假频谱，方便预览可视化效果。
@@ -6094,6 +6118,9 @@ impl App {
         if self.screen == screen {
             return;
         }
+        if screen != Screen::NowPlaying {
+            self.immersive = false;
+        }
         self.screen = screen;
         self.screen_fade = 1.0;
     }
@@ -6190,6 +6217,7 @@ impl App {
             player_page,
             self.ui.lyrics,
             self.ui.lyric_translation,
+            player_page && self.immersive,
         );
 
         // 队列是全局浮层：首页和正在播放页都能打开。
@@ -6369,7 +6397,14 @@ fn shortcut_event(
     use iced::keyboard::Event as KeyEvent;
     match keyboard_event {
         KeyEvent::KeyPressed { key, modifiers, .. } if status == iced::event::Status::Ignored => {
-            shortcut_for_key(key.as_ref(), modifiers).map(Message::ShortcutPressed)
+            use iced::keyboard::key::Named;
+            use iced::keyboard::Key;
+
+            if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                Some(Message::ExitImmersive)
+            } else {
+                shortcut_for_key(key.as_ref(), modifiers).map(Message::ShortcutPressed)
+            }
         }
         KeyEvent::KeyReleased { key, .. } => {
             release_shortcut_for_key(key.as_ref()).map(Message::ShortcutReleased)

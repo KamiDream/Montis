@@ -19,6 +19,9 @@ const MAX_BURST: usize = 140;
 /// 参考 VisualSpectrum：上升 τ≈45ms、下降 τ≈154ms。
 const ATTACK_RATE: f64 = 22.0;
 const RELEASE_RATE: f64 = 6.5;
+/// 中心圆低频的平滑速度：高 BPM 下避免封面跟着每一下鼓点抖动。
+const CENTER_ATTACK_RATE: f32 = 14.0;
+const CENTER_RELEASE_RATE: f32 = 4.5;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Particle {
@@ -73,6 +76,12 @@ pub struct RingScene {
     pub rotation: f32,
     /// 平滑后的低频能量（0~1），用于封面光晕等界面联动。
     pub bass: f32,
+    /// 平滑后的中心圆低频（最外 4 根条）：高 BPM 时平滑跟着拍点起伏。
+    center_bass: f32,
+    /// 最近拍点间隔（秒），用于高 BPM 下的不应期与粒子量调整。
+    beat_interval: f32,
+    /// 持续粒子发射的帧率无关累积量。
+    emit_carry: f32,
     /// 上一帧的秒数，后处理余晖按它计算衰减。
     pub last_dt: f32,
     /// 已检测到的鼓点次数（调试 / 测试）。
@@ -96,6 +105,9 @@ impl RingScene {
             particles: Vec::new(),
             rotation: 0.0,
             bass: 0.0,
+            center_bass: 0.0,
+            beat_interval: 0.0,
+            emit_carry: 0.0,
             last_dt: 1.0 / 60.0,
             beats: 0,
             lyric_boost: 0.0,
@@ -116,6 +128,9 @@ impl RingScene {
         self.bass_avg = 0.0;
         self.since_beat = 99.0;
         self.bass = 0.0;
+        self.center_bass = 0.0;
+        self.beat_interval = 0.0;
+        self.emit_carry = 0.0;
         self.beats = 0;
         self.lyric_boost = 0.0;
     }
@@ -176,6 +191,16 @@ impl RingScene {
             let k = if goal > *slot { attack } else { release };
             *slot += (goal - *slot) * k;
         }
+
+        // 中心圆 / 封面缩放：在已平滑的条高上再做一次快起慢落，
+        // 避免高 BPM 连续鼓点让封面一帧一跳。
+        let raw_center = self.center_bass_level();
+        let center_follow = if raw_center > self.center_bass {
+            1.0 - (-CENTER_ATTACK_RATE * dt).exp()
+        } else {
+            1.0 - (-CENTER_RELEASE_RATE * dt).exp()
+        };
+        self.center_bass += (raw_center - self.center_bass) * center_follow;
 
         // 余晖：`afterglow` 越大，拖尾越慢消失。
         let follow = 1.0 - (-(2.0 + 22.0 * (1.0 - config.afterglow as f64)) * dt as f64).exp();
@@ -238,6 +263,10 @@ impl RingScene {
     /// 必须和 `viz.rs` 里中心同心环的取值一致，封面才能和中心圆
     /// 同步起伏（`viz::center_scale`）。
     pub fn center_bass(&self) -> f32 {
+        self.center_bass
+    }
+
+    fn center_bass_level(&self) -> f32 {
         let count = self.shown.len().min(4);
         if count == 0 {
             return 0.0;
@@ -252,19 +281,33 @@ impl RingScene {
     }
 
     /// 从当前响亮的条尖持续飘出小粒子（参考 VisualSpectrum 的 emit）。
-    fn emit(&mut self, _dt: f32, config: &VisualizerConfig) {
+    fn emit(&mut self, dt: f32, config: &VisualizerConfig) {
         let count = self.shown.len();
-        if count == 0 || self.particles.len() >= MAX_PARTICLES {
+        // 鼓点爆发开启时给爆发留出空间：持续粒子先到软上限就让路，
+        // 避免高 BPM 快速打满粒子池后爆发时有时无。
+        let soft_cap = if config.burst {
+            (MAX_PARTICLES as f32 * 0.62) as usize
+        } else {
+            MAX_PARTICLES
+        };
+        if count == 0 || self.particles.len() >= soft_cap {
             return;
         }
-        let attempts = {
-            let base = (4.0 + count as f32 * 0.06) * (1.0 + self.lyric_boost * 1.6);
-            let density = config.particle_amount.clamp(0.0, 2.5);
-            if density <= 0.0 {
-                return;
-            }
-            ((base * density).round() as usize).min(MAX_SPAWN_PER_TICK)
-        };
+        let density = config.particle_amount.clamp(0.0, 2.5);
+        if density <= 0.0 {
+            self.emit_carry = 0.0;
+            return;
+        }
+        // 旧实现按 Tick 固定发射，120fps 下粒子量会翻倍；改成按时间累积。
+        let base = (4.0 + count as f32 * 0.06) * (1.0 + self.lyric_boost * 1.6);
+        let attempts_per_second = base * density * 60.0;
+        self.emit_carry =
+            (self.emit_carry + attempts_per_second * dt).min(MAX_SPAWN_PER_TICK as f32 * 3.0);
+        let attempts = self.emit_carry.floor() as usize;
+        self.emit_carry -= attempts as f32;
+        if attempts == 0 {
+            return;
+        }
         let speed_scale = config.particle_speed.clamp(0.2, 4.0);
         let life_scale = config.particle_life.clamp(0.2, 4.0);
         // 与 scene 一致：条高超过 100% 时底座收到圆心，粒子也从内圈往外飘。
@@ -277,7 +320,7 @@ impl RingScene {
             if self.rng.range_f32(0.0, 1.0) as f64 > value * value * 0.9 + 0.02 {
                 continue;
             }
-            if self.particles.len() >= MAX_PARTICLES {
+            if self.particles.len() >= soft_cap {
                 break;
             }
             let angle = index as f32 / count as f32 * TAU as f32 + self.rotation
@@ -298,20 +341,40 @@ impl RingScene {
     fn detect_beat(&mut self, dt: f32, config: &VisualizerConfig, bass: f64) {
         let sens = config.sensitivity.clamp(0.0, 1.0) as f64;
         let threshold = 1.55 + (1.04 - 1.55) * sens;
-        let refractory = 0.36 + (0.07 - 0.36) * sens;
+        let base_refractory = 0.36 + (0.07 - 0.36) * sens;
+        // 高 BPM：按最近拍间隔收紧不应期，避免漏拍或连续误触发。
+        let refractory = if self.beat_interval > 0.0 {
+            (self.beat_interval * 0.62).clamp(0.09, base_refractory as f32)
+        } else {
+            base_refractory as f32
+        };
         self.since_beat += dt;
 
         if self.bass_avg > 0.0
             && bass > self.bass_avg * threshold
             && bass > 0.15
-            && self.since_beat > refractory as f32
+            && self.since_beat > refractory
         {
+            let gap = self.since_beat;
+            if gap >= 0.09 && gap < 2.0 {
+                self.beat_interval = if self.beat_interval <= 0.0 {
+                    gap
+                } else {
+                    self.beat_interval + (gap - self.beat_interval) * 0.25
+                };
+            }
             self.since_beat = 0.0;
             self.beats += 1;
             self.spawn_burst(config);
         }
 
-        let follow = (dt as f64 * 1.5).min(1.0);
+        // 高 BPM 时低频参考线跟得更快，否则连续鼓点会把平均线抬高导致漏拍。
+        let urgency = if self.beat_interval > 0.0 {
+            ((0.55 - self.beat_interval) / 0.35).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let follow = (dt as f64 * (1.5 + 2.2 * f64::from(urgency))).min(1.0);
         if self.bass_avg == 0.0 {
             self.bass_avg = bass;
         } else {
@@ -323,7 +386,14 @@ impl RingScene {
     fn spawn_burst(&mut self, config: &VisualizerConfig) {
         let count = self.shown.len().max(1);
         let sens = config.sensitivity.clamp(0.0, 1.0);
-        let total = (28.0 + 68.0 * sens).round() as usize;
+        // 高 BPM 下拍点更密，按拍间隔减少单次爆发粒子数，
+        // 让单位时间粒子量保持稳定，而不是很快顶满粒子池。
+        let tempo_scale = if self.beat_interval > 0.0 {
+            (self.beat_interval / 0.5).clamp(0.45, 1.0)
+        } else {
+            1.0
+        };
+        let total = ((28.0 + 68.0 * sens) * tempo_scale).round() as usize;
         let spawn = total
             .min(MAX_BURST)
             .min(MAX_PARTICLES.saturating_sub(self.particles.len()));
@@ -607,14 +677,54 @@ mod tests {
         let mut scene = RingScene::new();
         scene.shown = vec![0.0; 72];
         scene.shown[..4].copy_from_slice(&[0.8, 0.4, 0.0, 0.0]);
-        assert!((scene.center_bass() - 0.3).abs() < 1e-6);
+        assert!((scene.center_bass_level() - 0.3).abs() < 1e-6);
 
         // 后面的条不参与：中心圆只看最外 4 根。
         scene.shown[10] = 1.0;
-        assert!((scene.center_bass() - 0.3).abs() < 1e-6);
+        assert!((scene.center_bass_level() - 0.3).abs() < 1e-6);
 
         scene.shown.clear();
-        assert_eq!(scene.center_bass(), 0.0);
+        assert_eq!(scene.center_bass_level(), 0.0);
+    }
+
+    #[test]
+    fn center_bass_is_smoothed_between_frames() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: false,
+            ..VisualizerConfig::default()
+        };
+        let mut scene = RingScene::new();
+        for _ in 0..30 {
+            scene.update(0.016, &[1.0; 72], &config);
+        }
+        let high = scene.center_bass();
+        assert!(high > 0.5);
+        scene.update(0.016, &[0.0; 72], &config);
+        assert!(scene.center_bass() < high, "应当开始回落");
+        assert!(scene.center_bass() > 0.2, "不能一帧跳回 0");
+    }
+
+    #[test]
+    fn high_tempo_bursts_respect_particle_budget() {
+        let config = VisualizerConfig {
+            particles: false,
+            burst: true,
+            sensitivity: 0.8,
+            ..VisualizerConfig::default()
+        };
+        let mut slow = RingScene::new();
+        slow.beat_interval = 0.5;
+        slow.spawn_burst(&config);
+        let mut fast = RingScene::new();
+        fast.beat_interval = 0.25;
+        fast.spawn_burst(&config);
+        assert!(
+            fast.particles.len() < slow.particles.len(),
+            "高 BPM 单次爆发应当更克制：{} vs {}",
+            fast.particles.len(),
+            slow.particles.len()
+        );
     }
 
     #[test]

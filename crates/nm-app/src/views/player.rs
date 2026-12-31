@@ -1106,11 +1106,21 @@ pub fn page(app: &App) -> Element<'_> {
     ]
     .into();
 
-    let content = column![top, iced::widget::vertical_space(), bottom]
-        .spacing(14)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center);
+    let content: Element<'_> = if app.immersive {
+        column![iced::widget::vertical_space(), bottom]
+            .spacing(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    } else {
+        column![top, iced::widget::vertical_space(), bottom]
+            .spacing(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    };
 
     // 底部可读性渐变：频谱会跑到曲目信息与控制台后面，压暗下半屏保证白字可读。
     // 收起时跟着淡出，只留一层很淡的底影给底部小进度条。

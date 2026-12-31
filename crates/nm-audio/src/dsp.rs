@@ -297,6 +297,11 @@ impl SpectrumProcessor {
 
     /// 同 [`Self::process`]，但把结果写进复用缓冲区，避免每帧分配。
     pub fn process_into(&mut self, bands: &[f64], out: &mut Vec<f64>) {
+        self.process_into_dt(bands, out, 1.0 / 60.0);
+    }
+
+    /// 按实际帧间隔进行攻击 / 释放平滑：高帧率或卡顿时手感与 60fps 一致。
+    pub fn process_into_dt(&mut self, bands: &[f64], out: &mut Vec<f64>, dt: f64) {
         if bands.len() != self.count {
             self.reset(Some(bands.len()));
         }
@@ -304,7 +309,10 @@ impl SpectrumProcessor {
             out.resize(self.count, 0.0);
         }
 
-        let falloff = self.ref_falloff;
+        let dt = dt.clamp(0.001, 0.1);
+        let falloff = smoothing_factor(self.ref_falloff, dt);
+        let attack = smoothing_factor(self.attack, dt);
+        let release = smoothing_factor(self.release, dt);
         let peak_all = bands.iter().copied().fold(0.0_f64, f64::max);
         self.global_ref = if peak_all > self.global_ref {
             peak_all
@@ -330,13 +338,19 @@ impl SpectrumProcessor {
             for i in lo..hi {
                 let x = (bands[i] * gain).clamp(0.0, 1.0).powf(self.gamma);
                 let prev = self.values[i];
-                let k = if x > prev { self.attack } else { self.release };
+                let k = if x > prev { attack } else { release };
                 let y = prev + (x - prev) * k;
                 self.values[i] = y;
                 out[i] = y;
             }
         }
     }
+}
+
+/// 把按 60fps 标定的平滑系数换算到实际帧间隔。
+fn smoothing_factor(per_frame: f64, dt: f64) -> f64 {
+    let per_frame = per_frame.clamp(0.0, 1.0);
+    1.0 - (1.0 - per_frame).powf((dt * 60.0).max(0.0))
 }
 
 #[cfg(test)]
@@ -410,5 +424,21 @@ mod tests {
         processor.process(&[1.0; 8]);
         let out = processor.process(&[0.0; 8]);
         assert!(out.iter().all(|value| *value > 0.0), "释放应当有拖尾");
+    }
+
+    #[test]
+    fn processor_smoothing_is_frame_rate_independent() {
+        let mut sixty = SpectrumProcessor::new(8, [1.0, 1.0, 1.0]);
+        let mut hundred_twenty = SpectrumProcessor::new(8, [1.0, 1.0, 1.0]);
+        let mut out_sixty = Vec::new();
+        let mut out_hundred_twenty = Vec::new();
+
+        sixty.process_into_dt(&[1.0; 8], &mut out_sixty, 1.0 / 60.0);
+        hundred_twenty.process_into_dt(&[1.0; 8], &mut out_hundred_twenty, 1.0 / 120.0);
+        hundred_twenty.process_into_dt(&[1.0; 8], &mut out_hundred_twenty, 1.0 / 120.0);
+
+        for (a, b) in out_sixty.iter().zip(&out_hundred_twenty) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
     }
 }
