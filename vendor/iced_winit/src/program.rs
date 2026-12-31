@@ -825,6 +825,10 @@ async fn run_instance<P, C>(
                                     new_mouse_interaction,
                                 ),
                             );
+                            window.raw.set_cursor_visible(
+                                new_mouse_interaction
+                                    != mouse::Interaction::Hidden,
+                            );
 
                             window.mouse_interaction = new_mouse_interaction;
                         }
@@ -896,6 +900,10 @@ async fn run_instance<P, C>(
                                     conversion::mouse_interaction(
                                         new_mouse_interaction,
                                     ),
+                                );
+                                window.raw.set_cursor_visible(
+                                    new_mouse_interaction
+                                        != mouse::Interaction::Hidden,
                                 );
 
                                 window.mouse_interaction =

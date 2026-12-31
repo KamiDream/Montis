@@ -453,6 +453,8 @@ pub fn mouse_interaction(
         Interaction::Move => winit::window::CursorIcon::Move,
         Interaction::Copy => winit::window::CursorIcon::Copy,
         Interaction::Help => winit::window::CursorIcon::Help,
+        // 可见性由调用方通过 `set_cursor_visible` 单独控制。
+        Interaction::Hidden => winit::window::CursorIcon::Default,
     }
 }
 

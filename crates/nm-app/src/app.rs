@@ -2313,7 +2313,7 @@ impl App {
                     self.show_settings = false;
                     self.show_quality = false;
                     self.show_queue = false;
-                    self.show_toast("已进入沉浸模式 · 按 Esc 退出");
+                    self.show_toast("已进入沉浸模式 · 按 Esc 或 Alt+A 退出");
                 }
                 Task::none()
             }
@@ -6301,7 +6301,7 @@ impl App {
         };
 
         // 平铺风格：不再铺柔光装饰，整页只用单色背景与卡片。
-        iced::widget::container(
+        let page: Element<'_> = iced::widget::container(
             iced::widget::Stack::with_children(vec![
                 backdrop_layer,
                 body,
@@ -6322,7 +6322,10 @@ impl App {
         .width(iced::Length::Fill)
         .height(iced::Length::Fill)
         .style(theme::page)
-        .into()
+        .into();
+
+        // 始终包一层，避免切换沉浸模式时改变组件树形状导致页面状态重建。
+        widgets::hide_cursor_when(page, self.immersive)
     }
 }
 
@@ -6400,7 +6403,9 @@ fn shortcut_event(
             use iced::keyboard::key::Named;
             use iced::keyboard::Key;
 
-            if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+            if is_immersive_shortcut(key.as_ref(), modifiers) {
+                Some(Message::ToggleImmersive)
+            } else if matches!(key.as_ref(), Key::Named(Named::Escape)) {
                 Some(Message::ExitImmersive)
             } else {
                 shortcut_for_key(key.as_ref(), modifiers).map(Message::ShortcutPressed)
@@ -6411,6 +6416,19 @@ fn shortcut_event(
         }
         _ => None,
     }
+}
+
+/// `Alt+A`：在播放页开关沉浸模式。
+fn is_immersive_shortcut(
+    key: iced::keyboard::Key<&str>,
+    modifiers: iced::keyboard::Modifiers,
+) -> bool {
+    use iced::keyboard::Key;
+    modifiers.alt()
+        && !modifiers.control()
+        && !modifiers.logo()
+        && !modifiers.shift()
+        && matches!(key, Key::Character("a" | "A"))
 }
 
 fn shortcut_for_key(
@@ -7957,6 +7975,16 @@ mod queue_tests {
             shortcut_for_key(Key::Named(Named::Space), Modifiers::CTRL),
             None
         );
+        assert!(is_immersive_shortcut(Key::Character("a"), Modifiers::ALT));
+        assert!(is_immersive_shortcut(Key::Character("A"), Modifiers::ALT));
+        assert!(!is_immersive_shortcut(
+            Key::Character("a"),
+            Modifiers::empty()
+        ));
+        assert!(!is_immersive_shortcut(
+            Key::Character("a"),
+            Modifiers::CTRL | Modifiers::ALT
+        ));
         // 松开事件忽略修饰键，保证按住 Ctrl 切换焦点后状态也能清掉。
         assert_eq!(
             release_shortcut_for_key(Key::Character("l")),
